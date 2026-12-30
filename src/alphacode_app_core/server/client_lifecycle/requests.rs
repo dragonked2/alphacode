@@ -92,6 +92,7 @@ pub(super) async fn dispatch(
         | Request::SetServiceTier { .. }
         | Request::SetTransport { .. }
         | Request::SetCompactionMode { .. }
+        | Request::SetDispatchPolicy { .. }
         | Request::RenameSession { .. }
         | Request::NotifyAuthChanged { .. }
         | Request::SwitchAnthropicAccount { .. }

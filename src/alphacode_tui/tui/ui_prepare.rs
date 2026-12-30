@@ -23,6 +23,9 @@ pub(crate) fn with_preparation_caches_for_test<T>(run: impl FnOnce() -> T) -> T 
     *full_prep_cache()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = FullPrepCacheState::default();
+    *transcript_hash_memo()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = TranscriptHashMemo::default();
     run()
 }
 
@@ -35,6 +38,91 @@ fn bypass_preparation_caches() -> bool {
     {
         false
     }
+}
+
+/// Per-message transcript hashes memoized for one `display_messages_version`.
+///
+/// Body rebuilds are not only caused by transcript edits: width, diff/
+/// diagram/centered mode, mermaid aspect, image signature/expansion and
+/// swarm-member signature are all in the body cache key, so a swarm status
+/// tick or a resize rebuilds the body at an unchanged messages version —
+/// and `matching_prefix_len` used to full-content-hash every message of a
+/// mature transcript on each such rebuild, with the tail message hashed
+/// again for its segment boundary and assistant-aux key.
+///
+/// Soundness rests on the same contract the body/full-prep caches already
+/// rely on: `display_messages_version` bumps on every transcript mutation
+/// (append, in-place content/title replacement, removal, clear, whole-vec
+/// replacement — verified at the `state_ui_messages`/`server_events`/
+/// `turn` mutation sites, which all funnel through
+/// `bump_display_messages_version*`). An in-place same-length edit
+/// therefore changes the version and misses this memo; buffer addresses
+/// and lengths are never trusted on their own. The slice pointer+length
+/// are part of the key only to keep two transcripts that happen to share
+/// a version value (e.g. a fresh app) from aliasing.
+///
+/// What this does not do: after a version bump (streaming append/tail
+/// edit) the prefix is hashed once for the new version. Reusing prefix
+/// hashes across a bump would need a changed-from index threaded from
+/// the mutation sites; shape/pointer identity cannot prove an index was
+/// not edited in place at the same length.
+#[derive(Default)]
+struct TranscriptHashMemo {
+    version: u64,
+    messages_ptr: usize,
+    messages_len: usize,
+    hashes: Vec<Option<u64>>,
+}
+
+fn transcript_hash_memo() -> &'static std::sync::Mutex<TranscriptHashMemo> {
+    static MEMO: std::sync::OnceLock<std::sync::Mutex<TranscriptHashMemo>> =
+        std::sync::OnceLock::new();
+    MEMO.get_or_init(|| std::sync::Mutex::new(TranscriptHashMemo::default()))
+}
+
+#[cfg(test)]
+static TRANSCRIPT_HASH_COMPUTES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Hash of `messages[index]`, memoized per (version, transcript identity).
+fn transcript_message_hash(version: u64, messages: &[DisplayMessage], index: usize) -> u64 {
+    let msg = &messages[index];
+    if bypass_preparation_caches() {
+        return crate::alphacode_tui_messages::memoized_stable_cache_hash(msg);
+    }
+    let ptr = messages.as_ptr() as usize;
+    {
+        let memo = transcript_hash_memo()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if memo.version == version
+            && memo.messages_ptr == ptr
+            && memo.messages_len == messages.len()
+            && let Some(Some(hash)) = memo.hashes.get(index)
+        {
+            return *hash;
+        }
+    }
+    // Hash outside the lock; another thread may fill the same slot with
+    // the same value meanwhile.
+    #[cfg(test)]
+    TRANSCRIPT_HASH_COMPUTES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let hash = crate::alphacode_tui_messages::memoized_stable_cache_hash(msg);
+    let mut memo = transcript_hash_memo()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if memo.version != version || memo.messages_ptr != ptr || memo.messages_len != messages.len() {
+        *memo = TranscriptHashMemo {
+            version,
+            messages_ptr: ptr,
+            messages_len: messages.len(),
+            hashes: vec![None; messages.len()],
+        };
+    }
+    if let Some(slot) = memo.hashes.get_mut(index) {
+        *slot = Some(hash);
+    }
+    hash
 }
 
 /// Auxiliary render data for an assistant message that is otherwise recomputed
@@ -77,11 +165,13 @@ fn assistant_aux_cache() -> &'static std::sync::Mutex<AssistantAuxCacheState> {
     CACHE.get_or_init(|| std::sync::Mutex::new(AssistantAuxCacheState::default()))
 }
 
-/// Compute (and cache) the auxiliary raw-line-map data for an assistant message.
-/// `cached` is the already-rendered (and possibly cached) display lines for the
-/// message; `align` and `centered` describe the current display mode.
-fn assistant_aux_data(
+/// Compute (and cache) the auxiliary raw-line-map data for an assistant
+/// message, with the message hash supplied by the caller
+/// (the version-keyed transcript memo), so a rendered tail message is
+/// not hashed once for the aux key and again for its segment boundary.
+fn assistant_aux_data_with_hash(
     msg: &DisplayMessage,
+    message_hash: u64,
     cached: &[Line<'static>],
     content_width: u16,
     centered: bool,
@@ -127,7 +217,7 @@ fn assistant_aux_data(
     }
 
     let key = AssistantAuxKey {
-        message_hash: crate::alphacode_tui_messages::memoized_stable_cache_hash(msg),
+        message_hash,
         content_len: msg.content.len(),
         content_width,
         centered,
@@ -1385,7 +1475,8 @@ pub(super) fn build_body_from_base(
     }
     // The selected base shares this key's width/mode/image signature. Find the
     // longest message prefix whose hashes still match the current transcript.
-    let k = matching_prefix_len(prev.as_ref(), messages);
+    let version = app.display_messages_version();
+    let k = matching_prefix_len_versioned(prev.as_ref(), messages, version);
     if k == prev_count && prev_count == msg_count {
         // Exact same messages (the body differs only by something not in the
         // cache key, e.g. a width-independent flag); reuse as-is.
@@ -1401,7 +1492,7 @@ pub(super) fn build_body_from_base(
     // Instead, when a message suffix still matches, render only the new head
     // and stitch the prepared suffix below it.
     let base_msgs = prev.message_boundaries.len();
-    let s = matching_suffix_len(prev.as_ref(), messages)
+    let s = matching_suffix_len_versioned(prev.as_ref(), messages, version)
         .min(base_msgs.saturating_sub(1))
         .min(msg_count.saturating_sub(1));
     if s > k {
@@ -1530,6 +1621,18 @@ impl BodyAcc {
 // `Vec<Line>` is never deep-cloned as a whole. Lines are cloned only once,
 // at materialization into the owned body accumulator (whose `Vec<Line>`
 // shape the rest of the frame pipeline consumes).
+/// Leading-blank rule for transcript spacing: prose messages breathe,
+/// a tool group gets one blank before its first row, and consecutive tool
+/// rows stay tight so they read as one collapsed block. Meta/todos/swarm
+/// cards attach to what precedes them.
+fn message_needs_leading_blank(role: &str, prev_role: Option<&str>) -> bool {
+    match role {
+        "meta" | "todos" | "swarm" => false,
+        "tool" => prev_role != Some("tool"),
+        _ => true,
+    }
+}
+
 fn render_message_into(
     ctx: &BodyRenderCtx<'_>,
     acc: &mut BodyAcc,
@@ -1541,14 +1644,44 @@ fn render_message_into(
     let app = ctx.app;
     let role = msg.effective_role();
     let align = default_message_alignment(role, centered);
+    // One hash per rendered message, shared by the assistant-aux key
+    // and the segment boundary, memoized for this messages version.
+    // The pointer check keeps the memo honest if a caller ever renders
+    // a message that is not `ctx.messages[msg_global_idx]`.
+    let msg_hash = if ctx
+        .messages
+        .get(msg_global_idx)
+        .is_some_and(|candidate| std::ptr::eq(candidate, msg))
+    {
+        transcript_message_hash(app.display_messages_version(), ctx.messages, msg_global_idx)
+    } else {
+        crate::alphacode_tui_messages::memoized_stable_cache_hash(msg)
+    };
 
+    let prev_role = msg_global_idx
+        .checked_sub(1)
+        .and_then(|idx| ctx.messages.get(idx))
+        .map(|prev| prev.effective_role());
     if (acc.body_has_content || !acc.lines.is_empty())
-        && role != "tool"
-        && role != "meta"
-        && role != "todos"
-        && role != "swarm"
+        && message_needs_leading_blank(role, prev_role)
     {
         acc.push_blank();
+    }
+    // Tool-group header: a run of 3+ consecutive tool rows collapses under
+    // one dim header so a long recon/edit burst reads as a single block
+    // instead of an undifferentiated wall of checkmarks. Individual rows
+    // stay one line each (details behind tool_call_details).
+    if role == "tool" && prev_role != Some("tool") {
+        let group_len = ctx.messages[msg_global_idx..]
+            .iter()
+            .take_while(|m| m.effective_role() == "tool")
+            .count();
+        if group_len >= 3 {
+            acc.push_auto(Line::from(Span::styled(
+                format!("  \u{2544} {group_len} tool calls"),
+                Style::default().fg(dim_color()),
+            )));
+        }
     }
 
     match role {
@@ -1602,8 +1735,9 @@ fn render_message_into(
                 acc.copy_targets
                     .push(offset_copy_target(target, acc.lines.len()));
             }
-            let aux = assistant_aux_data(
+            let aux = assistant_aux_data_with_hash(
                 msg,
+                msg_hash,
                 &cached,
                 content_width,
                 centered,
@@ -1882,7 +2016,7 @@ fn render_message_into(
     }
 
     acc.segments.push((
-        crate::alphacode_tui_messages::memoized_stable_cache_hash(msg),
+        msg_hash,
         acc.lines.len(),
         acc.raw_plain_lines.len(),
         acc.user_prompt_texts.len(),
@@ -2144,13 +2278,34 @@ pub(super) fn truncate_prepared_to_boundary(prepared: &mut PreparedMessages, kee
 /// hashes match the first `k` messages of `messages`. Returns `0` when nothing
 /// matches (caller then does a full rebuild). Bounded by the shorter of the two
 /// lengths.
+#[cfg(test)]
 pub(super) fn matching_prefix_len(base: &PreparedMessages, messages: &[DisplayMessage]) -> usize {
+    matching_prefix_len_with(base, messages, |index| {
+        crate::alphacode_tui_messages::memoized_stable_cache_hash(&messages[index])
+    })
+}
+
+/// Versioned prefix match with per-message hashes memoized for
+/// `messages_version` (see [`TranscriptHashMemo`]): repeat rebuilds at
+/// an unchanged version do not re-hash the unchanged prefix.
+fn matching_prefix_len_versioned(
+    base: &PreparedMessages,
+    messages: &[DisplayMessage],
+    version: u64,
+) -> usize {
+    matching_prefix_len_with(base, messages, |index| {
+        transcript_message_hash(version, messages, index)
+    })
+}
+
+fn matching_prefix_len_with(
+    base: &PreparedMessages,
+    messages: &[DisplayMessage],
+    hash_at: impl Fn(usize) -> u64,
+) -> usize {
     let limit = base.message_boundaries.len().min(messages.len());
     let mut k = 0;
-    while k < limit
-        && base.message_boundaries[k].msg_hash
-            == crate::alphacode_tui_messages::memoized_stable_cache_hash(&messages[k])
-    {
+    while k < limit && base.message_boundaries[k].msg_hash == hash_at(k) {
         k += 1;
     }
     k
@@ -2159,15 +2314,35 @@ pub(super) fn matching_prefix_len(base: &PreparedMessages, messages: &[DisplayMe
 /// Longest message suffix length `s` such that the last `s` boundaries of
 /// `base` hash-match the last `s` entries of `messages`. Used to detect a
 /// prepend (older compacted history loaded above an unchanged tail).
+#[cfg(test)]
 pub(super) fn matching_suffix_len(base: &PreparedMessages, messages: &[DisplayMessage]) -> usize {
+    matching_suffix_len_with(base, messages, |index| {
+        crate::alphacode_tui_messages::memoized_stable_cache_hash(&messages[index])
+    })
+}
+
+/// Versioned suffix match with per-message hashes memoized for
+/// `messages_version` (see [`TranscriptHashMemo`]).
+fn matching_suffix_len_versioned(
+    base: &PreparedMessages,
+    messages: &[DisplayMessage],
+    version: u64,
+) -> usize {
+    matching_suffix_len_with(base, messages, |index| {
+        transcript_message_hash(version, messages, index)
+    })
+}
+
+fn matching_suffix_len_with(
+    base: &PreparedMessages,
+    messages: &[DisplayMessage],
+    hash_at: impl Fn(usize) -> u64,
+) -> usize {
     let base_n = base.message_boundaries.len();
     let msg_n = messages.len();
     let limit = base_n.min(msg_n);
     let mut s = 0;
-    while s < limit
-        && base.message_boundaries[base_n - 1 - s].msg_hash
-            == crate::alphacode_tui_messages::memoized_stable_cache_hash(&messages[msg_n - 1 - s])
-    {
+    while s < limit && base.message_boundaries[base_n - 1 - s].msg_hash == hash_at(msg_n - 1 - s) {
         s += 1;
     }
     s
@@ -2865,3 +3040,44 @@ fn wrap_lines_with_map(
 #[cfg(test)]
 #[path = "ui_prepare/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod transcript_hash_memo_tests {
+    use super::*;
+
+    #[test]
+    fn hash_memo_reuses_within_a_version_and_recomputes_after_a_bump() {
+        with_preparation_caches_for_test(|| {
+            let mut messages = vec![
+                DisplayMessage::user("first prompt"),
+                DisplayMessage::assistant("a fairly long answer body"),
+            ];
+            let computes = || TRANSCRIPT_HASH_COMPUTES.load(std::sync::atomic::Ordering::SeqCst);
+            let before = computes();
+            let first = transcript_message_hash(7, &messages, 1);
+            let again = transcript_message_hash(7, &messages, 1);
+            assert_eq!(first, again);
+            assert_eq!(
+                computes() - before,
+                1,
+                "repeat rebuild at the same version must not re-hash"
+            );
+
+            // In-place same-length edit: the mutation sites bump the
+            // version, and the bump must miss the memo and see the
+            // new content.
+            messages[1].content = "a fairly long answer bodx".to_string();
+            assert_eq!(messages[1].content.len(), "a fairly long answer body".len());
+            let edited = transcript_message_hash(8, &messages, 1);
+            assert_ne!(edited, first, "same-length edit must change the hash");
+            assert_eq!(computes() - before, 2);
+
+            // A different transcript identity at the same version must
+            // not alias the memoized hashes.
+            let other = vec![DisplayMessage::assistant("a fairly long answer body")];
+            let other_hash = transcript_message_hash(8, &other, 0);
+            assert_eq!(other_hash, first);
+            assert_eq!(computes() - before, 3);
+        });
+    }
+}

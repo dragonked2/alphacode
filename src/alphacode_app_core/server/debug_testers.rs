@@ -299,10 +299,21 @@ async fn execute_tester_subcommand(
         },
         "stop" => {
             if let Some(pid) = tester.get("pid").and_then(|v| v.as_u64()) {
-                let _ = std::process::Command::new("kill")
-                    .arg("-TERM")
-                    .arg(pid.to_string())
-                    .output();
+                // `kill` does not exist on Windows; the platform helper
+                // routes SIGTERM through taskkill/WM_CLOSE there. On
+                // Unix keep the plain pid signal (the tester is not
+                // necessarily a process-group leader).
+                #[cfg(windows)]
+                if let Ok(pid) = u32::try_from(pid) {
+                    let _ = crate::alphacode_base::platform::signal_detached_process_group(pid, 15);
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = crate::alphacode_base::platform::helper_command("kill")
+                        .arg("-TERM")
+                        .arg(pid.to_string())
+                        .output();
+                }
             }
             let mut testers = load_testers()?;
             testers.retain(|t| t.get("id").and_then(|v| v.as_str()) != Some(tester_id));

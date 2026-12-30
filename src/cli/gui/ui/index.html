@@ -9,9 +9,11 @@
     <script>
       // Apply the saved theme before first paint so the light theme never flashes dark.
       try {
-        if (localStorage.getItem('alphacode.gui.theme') === 'light') {
+        var savedTheme = localStorage.getItem('alphacode.gui.theme') || 'dark';
+        if (savedTheme.endsWith('light')) {
           document.documentElement.classList.add('light');
         }
+        document.documentElement.dataset.theme = savedTheme;
       } catch (error) {}
     </script>
   </head>

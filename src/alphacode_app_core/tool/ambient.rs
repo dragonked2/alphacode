@@ -856,7 +856,7 @@ impl ScheduleTool {
         // scheduling.
         let git_branch = if let Some(wd) = ctx.working_dir.clone() {
             tokio::task::spawn_blocking(move || {
-                let mut child = std::process::Command::new("git")
+                let mut child = crate::alphacode_base::platform::helper_command("git")
                     .args(["rev-parse", "--abbrev-ref", "HEAD"])
                     .current_dir(wd)
                     .stdin(std::process::Stdio::null())

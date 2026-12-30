@@ -456,6 +456,7 @@ fn shell_command(command: &str) -> tokio::process::Command {
     #[cfg(windows)]
     {
         let mut cmd = tokio::process::Command::new("cmd");
+        crate::alphacode_base::platform::hide_helper_console(cmd.as_std_mut());
         cmd.arg("/C").arg(command);
         cmd
     }

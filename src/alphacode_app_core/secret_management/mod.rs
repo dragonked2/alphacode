@@ -2,8 +2,9 @@
 //!
 //! # Integration status — wired into the log path only
 //!
-//! The redaction engine has exactly one production caller today: the
-//! logging funnel (`alphacode_logging::Logger::write_with_prefix` passes
+//! The redaction engine's production callers are the logging funnel
+//! and the outbound-publication gate (`outbound_secret_gate`, wired at
+//! bash git-commit / gh PR dispatch and the GUI commit action): the (`alphacode_logging::Logger::write_with_prefix` passes
 //! every file-bound log line through `redact_for_logs`, Ascension fix for
 //! audit W-06). A detected secret in a free-form log message therefore no
 //! longer reaches the on-disk log verbatim. Everything else in this
@@ -80,9 +81,37 @@ pub use detection::{
 pub use handles::{HandleMetadata, HandlePermissions, SecretHandle, SecretHandleRegistry};
 pub use redaction::{
     RedactionContext, RedactionEngine, RedactionResult, RedactionScope, global_redaction_engine,
-    redact_for_logs,
+    redact_for_logs, redact_text,
 };
 pub use storage::{SecretEntry, SecretStore, StorageConfig, ZeroizingString};
+
+/// Outbound-publication secret gate: refuse text bound for a place that
+/// leaves the machine permanently (git commit message, PR/issue body)
+/// when the redaction engine recognises a secret shape in it. The error
+/// names only the count and types — never the value, and never a redacted
+/// preview that could still carry surrounding context. Pattern-bound like
+/// every detector here: a clean pass is not proof of absence.
+pub fn outbound_secret_gate(context: &str, text: &str) -> Result<(), String> {
+    let result = redact_text(text);
+    if !result.has_redactions {
+        return Ok(());
+    }
+    let mut types: Vec<String> = result
+        .secret_types
+        .iter()
+        .map(|kind| format!("{kind:?}"))
+        .collect();
+    types.sort();
+    types.dedup();
+    Err(format!(
+        "[secret-gate] Refused: {context} contains {} likely secret(s) ({}). \
+         Remove or redact the value and retry; secrets belong in environment \
+         variables or the credential store, never in commit/PR text. The \
+         value was not echoed.",
+        result.count,
+        types.join(", ")
+    ))
+}
 
 /// Global secret management instance
 static SECRET_MANAGER: LazyLock<StdRwLock<Option<Arc<SecretManager>>>> =
@@ -504,5 +533,17 @@ mod tests {
         assert!(result.redacted.contains("[REDACTED_GITHUB_TOKEN]"));
         assert!(!result.redacted.contains("sk-ant-oat01-"));
         assert!(!result.redacted.contains("ghp_"));
+    }
+
+    #[test]
+    fn outbound_secret_gate_refuses_without_echoing_the_value() {
+        // Built by concatenation so no secret-shaped literal lands in source.
+        let token = format!("ghp_{}", "A".repeat(36));
+        let err = outbound_secret_gate("the commit message", &format!("fix auth {token}"))
+            .expect_err("token in commit text must be refused");
+        assert!(err.contains("[secret-gate]"), "{err}");
+        assert!(!err.contains(&token), "value must never be echoed");
+        assert!(outbound_secret_gate("the commit message", "fix auth redirect").is_ok());
+        assert!(outbound_secret_gate("the PR body", "").is_ok());
     }
 }

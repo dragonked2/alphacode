@@ -105,6 +105,11 @@ impl Config {
             self.dictation.timeout_secs = parsed;
         }
 
+        // Permissions
+        if let Ok(v) = std::env::var("ALPHACODE_PERMISSION_MODE") {
+            self.permissions.mode = v;
+        }
+
         // Tools
         if let Ok(v) = std::env::var("ALPHACODE_TOOL_PROFILE") {
             self.tools.profile = v;
@@ -242,6 +247,14 @@ impl Config {
             if let Some(parsed) = parse_env_bool(&v) {
                 self.display.prompt_entry_animation = parsed;
             }
+        }
+        // Env wins over the config file so a motion-sensitive user can force
+        // reduced motion per-launch (or force it back off) without editing
+        // config.toml. Unparseable values leave the file setting untouched.
+        if let Ok(v) = std::env::var("ALPHACODE_REDUCED_MOTION")
+            && let Some(parsed) = parse_env_bool(&v)
+        {
+            self.display.reduced_motion = parsed;
         }
         if let Ok(v) = std::env::var("ALPHACODE_DISABLED_ANIMATIONS") {
             self.display.disabled_animations = parse_env_list(&v);

@@ -447,13 +447,20 @@ impl BedrockProvider {
                     aws_smithy_types::Document::Null
                 }
             }
-            serde_json::Value::String(v) => aws_smithy_types::Document::String(v.clone()),
+            serde_json::Value::String(v) => aws_smithy_types::Document::String(
+                crate::alphacode_provider_core::sanitize_wire_text(v).into_owned(),
+            ),
             serde_json::Value::Array(values) => aws_smithy_types::Document::Array(
                 values.iter().map(Self::json_to_document).collect(),
             ),
             serde_json::Value::Object(map) => aws_smithy_types::Document::Object(
                 map.iter()
-                    .map(|(key, value)| (key.clone(), Self::json_to_document(value)))
+                    .map(|(key, value)| {
+                        (
+                            crate::alphacode_provider_core::sanitize_wire_text(key).into_owned(),
+                            Self::json_to_document(value),
+                        )
+                    })
                     .collect::<HashMap<_, _>>(),
             ),
         }
@@ -570,9 +577,9 @@ impl BedrockProvider {
                 let mut content = Vec::new();
                 for block in &msg.content {
                     match block {
-                        JContentBlock::Text { text, .. } => {
-                            content.push(ContentBlock::Text(text.clone()))
-                        }
+                        JContentBlock::Text { text, .. } => content.push(ContentBlock::Text(
+                            crate::alphacode_provider_core::sanitize_wire_text(text).into_owned(),
+                        )),
                         JContentBlock::Image { media_type, data } => {
                             if !allow_images {
                                 return Some(Err(anyhow::anyhow!(
@@ -600,7 +607,10 @@ impl BedrockProvider {
                                     .status(status)
                                     .content(
                                         aws_sdk_bedrockruntime::types::ToolResultContentBlock::Text(
-                                            text.clone(),
+                                            crate::alphacode_provider_core::sanitize_wire_text(
+                                                text,
+                                            )
+                                            .into_owned(),
                                         ),
                                     )
                                     .build()
@@ -642,23 +652,55 @@ impl BedrockProvider {
             .collect()
     }
 
+    /// Memoized intermediate tool specs: (name, capped
+    /// description, Bedrock-normalized input schema). The schema
+    /// normalization and description capping otherwise rerun for
+    /// every tool on every request iteration and retry, over a
+    /// toolset that does not change mid-session. Keyed by tool
+    /// names/descriptions/schemas plus the description cap (the
+    /// only configuration the build reads); any change rebuilds.
+    /// The SDK `ToolConfiguration` is still built per request
+    /// from these triples, so nothing here depends on SDK types
+    /// being `Clone`.
+    #[cfg(feature = "aws-sdk")]
+    fn tool_specs(tools: &[ToolDefinition]) -> Vec<(String, String, Value)> {
+        static TOOLS_MEMO: crate::alphacode_provider_core::SchemaMemo<
+            Vec<(String, String, Value)>,
+        > = crate::alphacode_provider_core::SchemaMemo::new(8, 4 * 1024 * 1024);
+        let mut fingerprint =
+            crate::alphacode_provider_core::SchemaFingerprint::new("bedrock-tool-specs-v1");
+        fingerprint.write_usize(crate::alphacode_provider_core::tool_description_max_chars());
+        fingerprint.write_tools(tools);
+        TOOLS_MEMO.get_or_build(&fingerprint, || {
+            tools
+                .iter()
+                .map(|tool| {
+                    (
+                        tool.name.clone(),
+                        // Capped via the shared helper (N-7) like
+                        // every other provider builder.
+                        crate::alphacode_provider_core::sanitize_tool_description(
+                            &tool.description,
+                        ),
+                        Self::bedrock_input_schema(&tool.input_schema),
+                    )
+                })
+                .collect()
+        })
+    }
+
     #[cfg(feature = "aws-sdk")]
     fn tool_config(tools: &[ToolDefinition]) -> Option<ToolConfiguration> {
         if tools.is_empty() {
             return None;
         }
-        let bedrock_tools = tools
+        let bedrock_tools = Self::tool_specs(tools)
             .iter()
-            .filter_map(|tool| {
-                let input_schema = Self::bedrock_input_schema(&tool.input_schema);
-                let schema = ToolInputSchema::Json(Self::json_to_document(&input_schema));
+            .filter_map(|(name, description, input_schema)| {
+                let schema = ToolInputSchema::Json(Self::json_to_document(input_schema));
                 ToolSpecification::builder()
-                    .name(&tool.name)
-                    // Capped via the shared helper (N-7) like every
-                    // other provider builder.
-                    .description(crate::alphacode_provider_core::sanitize_tool_description(
-                        &tool.description,
-                    ))
+                    .name(name.clone())
+                    .description(description.clone())
                     .input_schema(schema)
                     .build()
                     .ok()

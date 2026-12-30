@@ -729,6 +729,21 @@ pub const MARTLLM_PROFILE: OpenAiCompatibleProfile = OpenAiCompatibleProfile {
     requires_api_key: true,
 };
 
+/// TrustedRouter — OpenAI-compatible gateway to models from many vendors.
+pub const TRUSTEDROUTER_PROFILE: OpenAiCompatibleProfile = OpenAiCompatibleProfile {
+    id: "trustedrouter",
+    display_name: "TrustedRouter",
+    // OpenAI-compatible Chat Completions at /v1/chat/completions with
+    // `Authorization: Bearer <key>`; GET /v1/models is public and lists every
+    // model with its context length and price.
+    api_base: "https://api.trustedrouter.com/v1",
+    api_key_env: "TRUSTEDROUTER_API_KEY",
+    env_file: "trustedrouter.env",
+    setup_url: "https://trustedrouter.com/console/api-keys?utm_source=alphacode",
+    default_model: Some("deepseek/deepseek-v4-flash"),
+    requires_api_key: true,
+};
+
 /// Anubis Router — OpenAI-compatible gateway to models from many labs,
 /// including uncensored open-weight ones. `GET /v1/models` needs the key and
 /// lists ids only.
@@ -743,7 +758,7 @@ pub const ANUBISROUTER_PROFILE: OpenAiCompatibleProfile = OpenAiCompatibleProfil
     requires_api_key: true,
 };
 
-pub(crate) const OPENAI_COMPAT_PROFILES: [OpenAiCompatibleProfile; 54] = [
+pub(crate) const OPENAI_COMPAT_PROFILES: [OpenAiCompatibleProfile; 55] = [
     GMICLOUD_PROFILE,
     OPENCODE_PROFILE,
     OPENCODE_GO_PROFILE,
@@ -797,6 +812,7 @@ pub(crate) const OPENAI_COMPAT_PROFILES: [OpenAiCompatibleProfile; 54] = [
     UNCENSORED_PROFILE,
     SCROKROAD_PROFILE,
     MARTLLM_PROFILE,
+    TRUSTEDROUTER_PROFILE,
     ANUBISROUTER_PROFILE,
 ];
 
@@ -864,6 +880,7 @@ pub use login_catalog::STACKIT_LOGIN_PROVIDER;
 pub use login_catalog::TOGETHER_AI_LOGIN_PROVIDER;
 pub use login_catalog::TOKENHARBOR_LOGIN_PROVIDER;
 pub use login_catalog::TOKENROUTER_LOGIN_PROVIDER;
+pub use login_catalog::TRUSTEDROUTER_LOGIN_PROVIDER;
 pub use login_catalog::UNCENSORED_LOGIN_PROVIDER;
 pub use login_catalog::UNIKEY_LOGIN_PROVIDER;
 pub use login_catalog::UNOROUTER_LOGIN_PROVIDER;

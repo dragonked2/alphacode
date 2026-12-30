@@ -141,8 +141,107 @@ pub async fn run_bounded_in(
     working_dir: Option<&Path>,
     timeout: Duration,
 ) -> Result<std::process::Output, String> {
-    let child = spawn_recon_tool(program, args, working_dir).await?;
+    let child = spawn_recon_tool(program, args, working_dir, false).await?;
     wait_bounded(child, program, timeout).await
+}
+
+/// Variant of [`run_bounded`] for stdin-contract tools (anew, qsreplace,
+/// gf, httprobe, kxss, unfurl, meg): the list input is piped to the
+/// child's stdin instead of being passed positionally while stdin is
+/// nulled — the combination that made those wrappers no-op or burn the
+/// full timeout. Same deadline, caps, hidden console, and auto-setup
+/// retry as [`run_bounded`]. Stdin is written from a spawned task so a
+/// child that fills its stdout pipe before consuming stdin cannot
+/// deadlock the writer.
+pub async fn run_bounded_with_stdin(
+    program: &str,
+    args: &[String],
+    stdin_bytes: Vec<u8>,
+    timeout: Duration,
+) -> Result<std::process::Output, String> {
+    let mut child = spawn_recon_tool(program, args, None, true).await?;
+    if let Some(mut stdin) = child.stdin.take() {
+        tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt as _;
+            // A child that exits early (bad flag, empty result) closes
+            // the pipe; that surfaces through its exit status/stderr,
+            // not as a writer error worth masking it with.
+            let _ = stdin.write_all(&stdin_bytes).await;
+            let _ = stdin.shutdown().await;
+        });
+    }
+    wait_bounded(child, program, timeout).await
+}
+
+/// Hard cap on list input fed to a stdin-contract tool. Matches the
+/// retained-output byte cap: larger lists belong in a file the tool
+/// reads itself, not in a pipe this process buffers whole.
+pub const MAX_STDIN_LIST_BYTES: usize = 16 * 1024 * 1024;
+
+/// Resolve a wrapper `input` value to the list bytes a stdin-contract
+/// tool consumes: an existing file is read (bounded), anything else is
+/// treated as inline list content (one host/URL, or newline-separated
+/// entries) exactly as the model supplied it.
+pub fn read_list_input(input: &str) -> Result<Vec<u8>, String> {
+    let path = Path::new(input.trim());
+    if path.is_file() {
+        let bytes = std::fs::read(path)
+            .map_err(|error| format!("could not read input file {}: {error}", path.display()))?;
+        if bytes.len() > MAX_STDIN_LIST_BYTES {
+            return Err(format!(
+                "input file {} is {} bytes, over the {} MiB stdin list cap; split the list and retry",
+                path.display(),
+                bytes.len(),
+                MAX_STDIN_LIST_BYTES / (1024 * 1024)
+            ));
+        }
+        return Ok(bytes);
+    }
+    let mut bytes = input.trim().as_bytes().to_vec();
+    if !bytes.ends_with(b"\n") {
+        bytes.push(b'\n');
+    }
+    Ok(bytes)
+}
+
+/// Post-process captured stdout lines for wrapper options the external
+/// tool has no flag for (sort/unique/max), instead of passing invented
+/// flags that make goflags tools exit 2. Returns the lines to render;
+/// callers still report the pre-cap total separately when they need it.
+pub fn shape_output_lines(
+    stdout: &[u8],
+    sort: bool,
+    unique: bool,
+    max: Option<usize>,
+) -> Vec<String> {
+    let mut lines: Vec<String> = String::from_utf8_lossy(stdout)
+        .lines()
+        .map(|line| line.trim_end().to_string())
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    if unique {
+        let mut seen = std::collections::HashSet::new();
+        lines.retain(|line| seen.insert(line.clone()));
+    }
+    if sort {
+        lines.sort();
+    }
+    if let Some(max) = max {
+        lines.truncate(max);
+    }
+    lines
+}
+
+/// Write shaped result lines to a wrapper `output` path. The external
+/// stdin tools have no `-o`; honouring the documented option here
+/// keeps the schema honest instead of silently dropping it.
+pub fn write_output_lines(path: &str, lines: &[String]) -> Result<(), String> {
+    let mut body = lines.join("\n");
+    if !body.is_empty() {
+        body.push('\n');
+    }
+    std::fs::write(path, body)
+        .map_err(|error| format!("could not write output file {path}: {error}"))
 }
 
 /// Spawn a known recon program, automatically setting up a missing Go tool
@@ -152,8 +251,9 @@ async fn spawn_recon_tool(
     program: &str,
     args: &[String],
     working_dir: Option<&Path>,
+    piped_stdin: bool,
 ) -> Result<tokio::process::Child, String> {
-    let mut cmd = recon_command(program, args, working_dir);
+    let mut cmd = recon_command(program, args, working_dir, piped_stdin);
     match cmd.spawn() {
         Ok(child) => Ok(child),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -169,7 +269,7 @@ async fn spawn_recon_tool(
                 | crate::alphacode_app_core::bugbounty_install::InstallOutcome::AlreadyPresent {
                     ..
                 } => {
-                    let mut retry = recon_command(program, args, working_dir);
+                    let mut retry = recon_command(program, args, working_dir, piped_stdin);
                     retry.spawn().map_err(|retry_error| {
                         format!(
                             "Could not launch {program} after successful setup: {retry_error}. Check `alphacode bugbounty doctor {program}`."
@@ -200,17 +300,21 @@ fn recon_command(
     program: &str,
     args: &[String],
     working_dir: Option<&Path>,
+    piped_stdin: bool,
 ) -> tokio::process::Command {
     // Prefer the Go build over a same-named executable on PATH (notably the
     // Python `httpx` CLI), and find Go tools in the default Go bin directory.
     let mut cmd = tokio::process::Command::new(resolve_program(program));
-    crate::alphacode_base::platform::hide_helper_console(cmd.as_std_mut());
     isolate_process_tree(&mut cmd);
     cmd.args(args)
         // Without this, dropping the `Child` on timeout detaches the process
         // instead of killing it and it keeps running in the background.
         .kill_on_drop(true)
-        .stdin(std::process::Stdio::null())
+        .stdin(if piped_stdin {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        })
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     // Recon tools run agent-directed work; keep them on the standard tool
@@ -231,7 +335,6 @@ pub async fn run_command_bounded(
     program: &str,
     timeout: Duration,
 ) -> Result<std::process::Output, String> {
-    crate::alphacode_base::platform::hide_helper_console(cmd.as_std_mut());
     isolate_process_tree(&mut cmd);
     strip_proxy_env(&mut cmd);
     cmd.kill_on_drop(true)
@@ -272,23 +375,30 @@ fn strip_proxy_env(cmd: &mut tokio::process::Command) {
 
 /// Give the direct child an isolated process group where supported so timeout
 /// cleanup can include grandchildren that inherited its command environment.
+///
+/// On Windows this must also keep the console hidden: `creation_flags`
+/// replaces rather than ORs, so setting `CREATE_NEW_PROCESS_GROUP`
+/// alone silently dropped the `CREATE_NO_WINDOW` set earlier and every
+/// recon tool flashed a console window. The combined helper is the
+/// only correct way to ask for both.
 fn isolate_process_tree(command: &mut tokio::process::Command) {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;
         command.as_std_mut().process_group(0);
+        crate::alphacode_base::platform::hide_helper_console(command.as_std_mut());
     }
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt as _;
         use windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP;
-        command
-            .as_std_mut()
-            .creation_flags(CREATE_NEW_PROCESS_GROUP);
+        crate::alphacode_base::platform::hide_helper_console_with_flags(
+            command.as_std_mut(),
+            CREATE_NEW_PROCESS_GROUP,
+        );
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = command;
+        crate::alphacode_base::platform::hide_helper_console(command.as_std_mut());
     }
 }
 
@@ -778,5 +888,42 @@ mod tests {
         assert!(notice.contains("empty source/run result"));
         assert!(notice.contains("not evidence that the target has no endpoints"));
         assert!(notice.contains("waybackurls"));
+    }
+
+    #[test]
+    fn read_list_input_treats_non_file_as_inline_list() {
+        assert_eq!(
+            read_list_input("example.com").expect("inline"),
+            b"example.com\n".to_vec()
+        );
+        assert_eq!(
+            read_list_input("a.example\nb.example\n").expect("inline"),
+            b"a.example\nb.example\n".to_vec()
+        );
+    }
+
+    #[test]
+    fn shape_output_lines_sorts_uniques_and_caps() {
+        assert_eq!(
+            shape_output_lines(b"b\na\nb\n\nc\n", true, true, Some(2)),
+            vec!["a".to_string(), "b".to_string()]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_bounded_with_stdin_pipes_list_to_child() {
+        // `cat` is the stdin-contract stand-in: what goes in must come
+        // back out, proving stdin is piped rather than nulled.
+        let output = run_bounded_with_stdin(
+            "cat",
+            &[],
+            b"one.example\ntwo.example\n".to_vec(),
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("cat run");
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"one.example\ntwo.example\n".to_vec());
     }
 }

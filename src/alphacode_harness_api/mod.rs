@@ -26,6 +26,9 @@ pub use requests::*;
 pub use sockets::{api_socket_path, legacy_socket_path, runtime_dir};
 
 #[cfg(test)]
+#[path = "depth_tests.rs"]
+mod depth_tests;
+#[cfg(test)]
 #[path = "harness_api_tests/schema_snapshot.rs"]
 mod schema_snapshot_tests;
 

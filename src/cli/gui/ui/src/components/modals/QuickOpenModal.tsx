@@ -2,7 +2,7 @@ import { useState, useEffect, useRef, useMemo, useId, useCallback, useDeferredVa
 import { useDialogA11y } from '../../utils/useDialogA11y';
 import { Search, File, FileCode, FileJson, FileText, FileType, X, CornerDownLeft } from 'lucide-react';
 import { cn, errorMessage } from '../../utils/helpers';
-import { useTranslation } from '../../i18n/useTranslation';
+import { useTranslation, tx } from '../../i18n/useTranslation';
 import { bridge } from '../../services/bridge';
 
 interface QuickOpenModalProps {
@@ -64,7 +64,7 @@ export function QuickOpenModal({ isOpen, workingDir, onClose, onOpenFile }: Quic
       setLoadState('ready');
     }).catch(error => {
       if (!current) return;
-      setLoadError(errorMessage(error, isAr ? 'تعذر تحميل الملفات.' : 'Could not load workspace files.'));
+      setLoadError(errorMessage(error, tx(isAr, 'quickOpenModalCouldNotLoadWorkspaceFiles_654e4a')));
       setLoadState('error');
     });
     return () => { current = false; };
@@ -85,7 +85,7 @@ export function QuickOpenModal({ isOpen, workingDir, onClose, onOpenFile }: Quic
       }).catch(error => {
         if (current) setRemoteSearchError({
           query: search,
-          message: errorMessage(error, isAr ? 'تعذر البحث في مساحة العمل.' : 'Workspace search failed.'),
+          message: errorMessage(error, tx(isAr, 'quickOpenModalWorkspaceSearchFailed_e65dce')),
         });
       });
     }, 260);
@@ -188,7 +188,7 @@ export function QuickOpenModal({ isOpen, workingDir, onClose, onOpenFile }: Quic
       dir={dir}
     >
       <div ref={dialogRef} role="dialog" aria-modal="true" aria-labelledby="ac-quick-open-title" tabIndex={-1} className="ac-dialog ac-palette w-full max-w-2xl max-h-[calc(100dvh-2rem)] sm:max-h-[calc(100dvh-4rem)] overflow-hidden flex flex-col">
-        <h2 id="ac-quick-open-title" className="sr-only">{isAr ? 'فتح ملف' : 'Quick open'}</h2>
+        <h2 id="ac-quick-open-title" className="sr-only">{tx(isAr, 'quickOpenModalQuickOpen_27bf35')}</h2>
         {/* Search Input Bar */}
         <div className="ac-palette-head flex items-center gap-3 px-4">
           <Search size={16} aria-hidden="true" className="text-[var(--ac-text-dim)] shrink-0" />
@@ -202,17 +202,17 @@ export function QuickOpenModal({ isOpen, workingDir, onClose, onOpenFile }: Quic
             aria-controls={resultsId}
             aria-autocomplete="list"
             aria-activedescendant={filtered[activeIndex] ? `${resultsId}-${activeIndex}` : undefined}
-            aria-label={isAr ? 'البحث عن ملف' : 'Search for a file'}
+            aria-label={tx(isAr, 'quickOpenModalSearchForAFile_d372d6')}
             value={query}
             onChange={e => setQuery(e.target.value)}
             onKeyDown={handleKeyDown}
-            placeholder={isAr ? 'البحث عن ملف بالاسم أو المسار… (Ctrl+P)' : 'Type file name to open… (Ctrl+P)'}
+            placeholder={tx(isAr, 'quickOpenModalTypeFileNameToOpen_70a424')}
             className="min-w-0 flex-1 bg-transparent text-sm text-[var(--ac-text)] outline-none placeholder:text-[var(--ac-text-dim)]"
           />
           {query && (
             <button
               type="button"
-              aria-label={isAr ? 'مسح البحث' : 'Clear file search'}
+              aria-label={tx(isAr, 'quickOpenModalClearFileSearch_c90936')}
               onClick={() => {
                 setQuery('');
                 searchInputRef.current?.focus({ preventScroll: true });
@@ -222,13 +222,13 @@ export function QuickOpenModal({ isOpen, workingDir, onClose, onOpenFile }: Quic
               <X size={14} aria-hidden="true" />
             </button>
           )}
-          <button type="button" aria-label={isAr ? 'إغلاق' : 'Close'} onClick={onClose} className="ac-mbtn ac-mbtn--icon">
+          <button type="button" aria-label={tx(isAr, 'close')} onClick={onClose} className="ac-mbtn ac-mbtn--icon">
             <X size={16} aria-hidden="true" />
           </button>
         </div>
 
         {/* Results List */}
-        <div ref={listRef} id={resultsId} role="listbox" aria-busy={query !== deferredQuery || visibleLoadState === 'loading' || remoteSearchPending} aria-label={isAr ? 'الملفات' : 'Files'} className="min-h-0 max-h-[380px] overflow-y-auto p-1.5">
+        <div ref={listRef} id={resultsId} role="listbox" aria-busy={query !== deferredQuery || visibleLoadState === 'loading' || remoteSearchPending} aria-label={tx(isAr, 'appFiles_ed3e85')} className="min-h-0 max-h-[380px] overflow-y-auto p-1.5">
           {filtered.length > 0 && (
             filtered.map((filePath, idx) => {
               const isSelected = idx === activeIndex;
@@ -275,12 +275,12 @@ export function QuickOpenModal({ isOpen, workingDir, onClose, onOpenFile }: Quic
 
         {filtered.length === 0 && (
           <div className="flex flex-col items-center gap-3 p-8 text-center text-sm text-[var(--ac-text-dim)]" role={visibleLoadState === 'error' ? 'alert' : 'status'} aria-live={visibleLoadState === 'error' ? 'assertive' : 'polite'}>
-            <span>{!workingDir ? (isAr ? 'افتح مساحة عمل أولًا.' : 'Open a workspace to search its files.')
-              : visibleLoadState === 'loading' ? (isAr ? 'جاري تحميل الملفات…' : 'Loading files…')
+            <span>{!workingDir ? (tx(isAr, 'quickOpenModalOpenAWorkspaceToSearch_35f1eb'))
+              : visibleLoadState === 'loading' ? (tx(isAr, 'quickOpenModalLoadingFiles_ad342a'))
               : visibleLoadState === 'error' ? loadError
-              : query !== deferredQuery ? (isAr ? 'جارٍ تحديث النتائج…' : 'Updating results…')
-              : remoteSearchPending ? (isAr ? 'جارٍ البحث في مساحة العمل…' : 'Searching the full workspace…')
-              : (isAr ? 'لا توجد ملفات مطابقة' : 'No matching files found')}</span>
+              : query !== deferredQuery ? (tx(isAr, 'quickOpenModalUpdatingResults_7317c0'))
+              : remoteSearchPending ? (tx(isAr, 'quickOpenModalSearchingTheFullWorkspace_8246fb'))
+              : (tx(isAr, 'quickOpenModalNoMatchingFilesFound_a6f85b'))}</span>
             {query && visibleLoadState === 'ready' && query === deferredQuery && !remoteSearchPending && !currentRemoteError && (
               <button
                 type="button"
@@ -290,7 +290,7 @@ export function QuickOpenModal({ isOpen, workingDir, onClose, onOpenFile }: Quic
                   searchInputRef.current?.focus({ preventScroll: true });
                 }}
               >
-                {isAr ? 'مسح البحث' : 'Clear search'}
+                {tx(isAr, 'modelClearSearch')}
               </button>
             )}
           </div>
@@ -298,18 +298,18 @@ export function QuickOpenModal({ isOpen, workingDir, onClose, onOpenFile }: Quic
 
         {filtered.length > 0 && remoteSearchPending && (
           <div role="status" className="px-4 pb-2 text-center text-[11px] text-[var(--ac-text-dim)]">
-            {isAr ? 'جارٍ البحث في مساحة العمل كاملة…' : 'Searching the full workspace…'}
+            {tx(isAr, 'quickOpenModalSearchingTheFullWorkspace_9d3dd3')}
           </div>
         )}
 
         {visibleLoadState === 'ready' && searchLimited && !remoteSearchPending && (
           <div className="px-4 pb-2 text-center text-[11px] text-[var(--ac-text-dim)]" role="status">
-            {isAr ? 'يتم عرض أفضل 50 نتيجة. استخدم بحثًا أدق لرؤية ملفات أخرى.' : 'Showing the 50 best matches. Refine your search to find other files.'}
+            {tx(isAr, 'quickOpenModalShowingThe50BestMatches_6f9c83')}
           </div>
         )}
         {currentRemoteError && (
           <div className="flex flex-wrap items-center justify-center gap-x-2 gap-y-1 px-4 pb-2 text-center text-[11px] text-[var(--ac-warning)]">
-            <span role="status">{isAr ? 'تعذر البحث الكامل. يتم عرض الملفات المفهرسة فقط.' : 'Full workspace search failed. Showing indexed files only.'}</span>
+            <span role="status">{tx(isAr, 'quickOpenModalFullWorkspaceSearchFailedShowing_cf6e7d')}</span>
             <span className="min-w-0 break-words text-[var(--ac-text-dim)]">{currentRemoteError.message}</span>
             <button
               type="button"
@@ -320,7 +320,7 @@ export function QuickOpenModal({ isOpen, workingDir, onClose, onOpenFile }: Quic
                 setRemoteSearchAttempt(value => value + 1);
               }}
             >
-              {isAr ? 'إعادة محاولة البحث الكامل' : 'Retry full search'}
+              {tx(isAr, 'quickOpenModalRetryFullSearch_b9c59b')}
             </button>
           </div>
         )}
@@ -331,7 +331,7 @@ export function QuickOpenModal({ isOpen, workingDir, onClose, onOpenFile }: Quic
             forceRefreshRef.current = true;
             setAttempt(value => value + 1);
           }} className="ac-mbtn self-center mb-2">
-            {isAr ? 'إعادة تحميل الملفات' : 'Retry loading files'}
+            {tx(isAr, 'quickOpenModalRetryLoadingFiles_a7ce72')}
           </button>
         )}
         <div className="ac-palette-foot flex shrink-0 items-center justify-between gap-2 px-4 select-none">
@@ -339,19 +339,19 @@ export function QuickOpenModal({ isOpen, workingDir, onClose, onOpenFile }: Quic
             <span className="flex items-center gap-1">
               <kbd className="ac-kbd">↑</kbd>
               <kbd className="ac-kbd">↓</kbd>
-              <span>{isAr ? 'للتنقل' : 'to navigate'}</span>
+              <span>{tx(isAr, 'quickOpenModalToNavigate_f0522c')}</span>
             </span>
             <span className="flex items-center gap-1">
               <kbd className="ac-kbd">Enter</kbd>
-              <span>{isAr ? 'للاختيار' : 'to open'}</span>
+              <span>{tx(isAr, 'quickOpenModalToOpen_d6a463')}</span>
             </span>
             <span className="flex items-center gap-1">
               <kbd className="ac-kbd">Esc</kbd>
-              <span>{isAr ? 'للإغلاق' : 'to close'}</span>
+              <span>{tx(isAr, 'quickOpenModalToClose_b2fe41')}</span>
             </span>
           </div>
 
-          {limited && <span className="text-[var(--ac-text-dim)]">{isAr ? 'قائمة محدودة' : 'Listing limited'}</span>}
+          {limited && <span className="text-[var(--ac-text-dim)]">{tx(isAr, 'quickOpenModalListingLimited_fd7f07')}</span>}
         </div>
       </div>
     </div>

@@ -630,6 +630,7 @@ pub(in crate::alphacode_tui::tui::app) fn handle_config_command(
             url: Some("http://127.0.0.1:9877/mcp".to_string()),
             enabled: Some(true),
             disabled: None,
+            allowed_tools: None,
         };
         match crate::mcp::admin::upsert_server("burp", server) {
             Ok(()) => app.push_display_message(DisplayMessage {

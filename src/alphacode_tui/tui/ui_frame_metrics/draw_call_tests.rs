@@ -55,6 +55,22 @@ fn draw_call_history_records_all_draws_and_summarizes() {
 }
 
 #[test]
+fn draw_call_warning_only_for_genuine_stutter() {
+    let mut steady = sample(0, 40.0, Some(10));
+    steady.total_ms = 41.0;
+    assert!(!draw_call_worth_warning(&steady), "steady 41ms tick");
+    let mut unchanged = sample(0, 80.0, Some(0));
+    unchanged.total_ms = 81.0;
+    assert!(!draw_call_worth_warning(&unchanged), "no cells changed");
+    let mut stutter = sample(0, 80.0, Some(10));
+    stutter.total_ms = 81.0;
+    assert!(draw_call_worth_warning(&stutter), "81ms with changes");
+    let mut severe = sample(0, 120.0, Some(0));
+    severe.total_ms = 121.0;
+    assert!(draw_call_worth_warning(&severe), "severe always warns");
+}
+
+#[test]
 fn stability_hash_span_iteration_matches_plain_text_hash() {
     use ratatui::text::{Line, Span};
     // The span-iteration hash must equal what hashing the concatenated

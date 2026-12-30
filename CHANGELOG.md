@@ -10,6 +10,17 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 - Added Anubis Router (`anubisrouter`) as an OpenAI-compatible API-key provider (`ANUBIS_ROUTER_API_KEY`, `https://api.anubisrouter.com/v1`), defaulting to `deepseek/deepseek-v4.1-flash`.
 
+## [1.1.53]
+
+### Added
+
+- Added TrustedRouter (`trustedrouter`) as an OpenAI-compatible API-key provider (`TRUSTEDROUTER_API_KEY`, `https://api.trustedrouter.com/v1`), defaulting to `deepseek/deepseek-v4-flash`. Requests to it carry `X-Title: Alphacode`.
+
+### Fixed
+
+- Retried Gemini `generateContent` requests that fail with a missing `thought_signature` error.
+- Hardened Windows CI/test reliability: repaired `deny.toml` UTF-8 encoding, removed a duplicate command-risk wrapper table declaration, and made checkpoint/program-queue persistence retry transient filesystem errors.
+
 ## [1.1.52]
 
 ### Fixed

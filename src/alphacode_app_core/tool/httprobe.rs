@@ -278,9 +278,12 @@ impl Tool for HttprobeTool {
         let params: HttprobeInput = normalize_httprobe_input(&input)?;
         let args = build_args(&params)?;
 
-        let output = super::recon_common::run_bounded(
+        let stdin =
+            super::recon_common::read_list_input(&params.input).map_err(anyhow::Error::msg)?;
+        let output = super::recon_common::run_bounded_with_stdin(
             "httprobe",
             &args,
+            stdin,
             super::recon_common::DEFAULT_TOOL_TIMEOUT,
         )
         .await
@@ -308,7 +311,23 @@ impl Tool for HttprobeTool {
             return Err(anyhow::anyhow!("httprobe exited with error: {detail}"));
         }
 
-        let (lines, total, truncated) = super::recon_common::parse_lines(&output.stdout);
+        let mut shaped =
+            super::recon_common::shape_output_lines(&output.stdout, false, false, None);
+        if params.https_only {
+            shaped.retain(|line| line.starts_with("https://"));
+        }
+        if params.http_only {
+            shaped.retain(|line| line.starts_with("http://"));
+        }
+        if let Some(ref path) = params.output {
+            super::recon_common::write_output_lines(path, &shaped).map_err(anyhow::Error::msg)?;
+        }
+        let total = shaped.len();
+        let truncated = total > super::recon_common::MAX_OUTPUT_LINES;
+        let lines: Vec<String> = shaped
+            .into_iter()
+            .take(super::recon_common::MAX_OUTPUT_LINES)
+            .collect();
 
         let mut result = format!("httprobe found {} live hosts:\n\n", total);
         for line in &lines {
@@ -497,27 +516,70 @@ fn normalize_httprobe_input(input: &Value) -> Result<HttprobeInput> {
 }
 
 fn build_args(params: &HttprobeInput) -> Result<Vec<String>> {
+    // Real httprobe contract: hosts on stdin; flags are -c concurrency,
+    // -p port (repeatable, optionally scheme-prefixed), -t timeout in
+    // *milliseconds*, and -prefer-https. The old wrapper passed the
+    // input file positionally with stdin nulled plus ~25 invented
+    // httpx-style flags, so every call exited on flag parse. Options
+    // httprobe cannot honour are rejected with the tool that can,
+    // instead of being silently dropped or faked.
+    let unsupported = params.follow_redirects
+        || params.json
+        || params.verbose
+        || params.status_codes.is_some()
+        || params.title
+        || params.tech_detect
+        || params.content_length
+        || params.web_server
+        || params.cdn
+        || params.tls
+        || params.method
+        || params.response_size
+        || params.content_type
+        || params.location
+        || params.body_hash
+        || params.header_hash
+        || params.favicon_hash
+        || params.screenshot
+        || params.save_response
+        || params.save_response_dir.is_some()
+        || params.save_response_file.is_some()
+        || params.save_response_header
+        || params.save_response_body
+        || params.save_response_body_file.is_some()
+        || params.save_response_body_dir.is_some()
+        || params.save_response_header_file.is_some()
+        || params.save_response_header_dir.is_some()
+        || params.save_response_screenshot_file.is_some()
+        || params.save_response_screenshot_dir.is_some()
+        || params.save_response_body_hash_file.is_some()
+        || params.save_response_body_hash_dir.is_some()
+        || params.save_response_header_hash_file.is_some()
+        || params.save_response_header_hash_dir.is_some()
+        || params.save_response_favicon_hash_file.is_some()
+        || params.save_response_favicon_hash_dir.is_some();
+    if unsupported {
+        anyhow::bail!(
+            "httprobe only probes liveness (ports/concurrency/timeout/prefer-https); title, tech-detect, status codes, hashes, screenshots and save-response options belong to the httpx tool"
+        );
+    }
     let mut args = Vec::new();
-
-    args.push(params.input.clone());
-
     if let Some(ref ports) = params.ports {
-        args.push("-p".to_string());
-        args.push(ports.clone());
+        for port in ports.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+            args.push("-p".to_string());
+            args.push(port.to_string());
+        }
     }
     if params.https_only {
-        args.push("-https".to_string());
-    }
-    if params.http_only {
-        args.push("-http".to_string());
-    }
-    if params.follow_redirects {
-        args.push("-follow-redirects".to_string());
+        // -prefer-https is the closest real flag: https is tried and
+        // preferred; the wrapper additionally filters http:// lines
+        // out of the result when https_only is set.
+        args.push("-prefer-https".to_string());
     }
     if let Some(timeout) = params.timeout {
         let timeout = super::recon_common::recon_timeout_secs(Some(timeout), 30, "httprobe")?;
-        args.push("-timeout".to_string());
-        args.push(timeout.to_string());
+        args.push("-t".to_string());
+        args.push((timeout * 1000).to_string());
     }
     if let Some(concurrency) = params.concurrency {
         let concurrency =
@@ -525,131 +587,7 @@ fn build_args(params: &HttprobeInput) -> Result<Vec<String>> {
         args.push("-c".to_string());
         args.push(concurrency.to_string());
     }
-    if let Some(ref output) = params.output {
-        args.push("-o".to_string());
-        args.push(output.clone());
-    }
-    if params.json {
-        args.push("-json".to_string());
-    }
-    if params.silent {
-        args.push("-silent".to_string());
-    }
-    if params.verbose {
-        args.push("-verbose".to_string());
-    }
-    if let Some(ref codes) = params.status_codes {
-        args.push("-status-code".to_string());
-        args.push(codes.clone());
-    }
-    if params.title {
-        args.push("-title".to_string());
-    }
-    if params.tech_detect {
-        args.push("-tech-detect".to_string());
-    }
-    if params.content_length {
-        args.push("-content-length".to_string());
-    }
-    if params.web_server {
-        args.push("-web-server".to_string());
-    }
-    if params.cdn {
-        args.push("-cdn".to_string());
-    }
-    if params.tls {
-        args.push("-tls".to_string());
-    }
-    if params.method {
-        args.push("-method".to_string());
-    }
-    if params.response_size {
-        args.push("-response-size".to_string());
-    }
-    if params.content_type {
-        args.push("-content-type".to_string());
-    }
-    if params.location {
-        args.push("-location".to_string());
-    }
-    if params.body_hash {
-        args.push("-body-hash".to_string());
-    }
-    if params.header_hash {
-        args.push("-header-hash".to_string());
-    }
-    if params.favicon_hash {
-        args.push("-favicon-hash".to_string());
-    }
-    if params.screenshot {
-        args.push("-screenshot".to_string());
-    }
-    if params.save_response {
-        args.push("-save-response".to_string());
-    }
-    if let Some(ref dir) = params.save_response_dir {
-        args.push("-save-response-dir".to_string());
-        args.push(dir.clone());
-    }
-    if let Some(ref file) = params.save_response_file {
-        args.push("-save-response-file".to_string());
-        args.push(file.clone());
-    }
-    if params.save_response_header {
-        args.push("-save-response-header".to_string());
-    }
-    if params.save_response_body {
-        args.push("-save-response-body".to_string());
-    }
-    if let Some(ref file) = params.save_response_body_file {
-        args.push("-save-response-body-file".to_string());
-        args.push(file.clone());
-    }
-    if let Some(ref dir) = params.save_response_body_dir {
-        args.push("-save-response-body-dir".to_string());
-        args.push(dir.clone());
-    }
-    if let Some(ref file) = params.save_response_header_file {
-        args.push("-save-response-header-file".to_string());
-        args.push(file.clone());
-    }
-    if let Some(ref dir) = params.save_response_header_dir {
-        args.push("-save-response-header-dir".to_string());
-        args.push(dir.clone());
-    }
-    if let Some(ref file) = params.save_response_screenshot_file {
-        args.push("-save-response-screenshot-file".to_string());
-        args.push(file.clone());
-    }
-    if let Some(ref dir) = params.save_response_screenshot_dir {
-        args.push("-save-response-screenshot-dir".to_string());
-        args.push(dir.clone());
-    }
-    if let Some(ref file) = params.save_response_body_hash_file {
-        args.push("-save-response-body-hash-file".to_string());
-        args.push(file.clone());
-    }
-    if let Some(ref dir) = params.save_response_body_hash_dir {
-        args.push("-save-response-body-hash-dir".to_string());
-        args.push(dir.clone());
-    }
-    if let Some(ref file) = params.save_response_header_hash_file {
-        args.push("-save-response-header-hash-file".to_string());
-        args.push(file.clone());
-    }
-    if let Some(ref dir) = params.save_response_header_hash_dir {
-        args.push("-save-response-header-hash-dir".to_string());
-        args.push(dir.clone());
-    }
-    if let Some(ref file) = params.save_response_favicon_hash_file {
-        args.push("-save-response-favicon-hash-file".to_string());
-        args.push(file.clone());
-    }
-    if let Some(ref dir) = params.save_response_favicon_hash_dir {
-        args.push("-save-response-favicon-hash-dir".to_string());
-        args.push(dir.clone());
-    }
-
+    let _ = params.silent;
     Ok(args)
 }
 
@@ -666,5 +604,27 @@ mod tests {
             let params = normalize_httprobe_input(&payload).expect("normalize");
             assert_eq!(params.input, "hosts.txt");
         }
+    }
+
+    #[test]
+    fn build_args_uses_real_httprobe_flags() {
+        let params = normalize_httprobe_input(&serde_json::json!({"input":"hosts.txt","ports":"80,443","timeout":2,"concurrency":10,"https_only":true})).expect("normalize");
+        assert_eq!(
+            build_args(&params).expect("args"),
+            vec![
+                "-p".to_string(),
+                "80".to_string(),
+                "-p".to_string(),
+                "443".to_string(),
+                "-prefer-https".to_string(),
+                "-t".to_string(),
+                "2000".to_string(),
+                "-c".to_string(),
+                "10".to_string()
+            ]
+        );
+        let bad = normalize_httprobe_input(&serde_json::json!({"input":"hosts.txt","title":true}))
+            .expect("normalize");
+        assert!(build_args(&bad).is_err());
     }
 }

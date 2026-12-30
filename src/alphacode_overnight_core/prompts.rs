@@ -200,7 +200,12 @@ Initial steps:
             .display(),
         validation = manifest.validation_dir.display(),
         review_html = manifest.review_path.display(),
-        manifest_path = manifest.run_dir.join("manifest.json").display(),
+        manifest_path = manifest
+            .run_dir
+            .join("manifest.json")
+            .display()
+            .to_string()
+            .replace('\\', "/"),
     )
 }
 

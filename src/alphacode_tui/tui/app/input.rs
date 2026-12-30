@@ -1023,6 +1023,10 @@ pub(super) use history_navigation::text_input_for_key_event;
 #[path = "input/event_routing.rs"]
 mod event_routing;
 
+#[path = "input/vim_composer.rs"]
+mod vim_composer;
+pub(super) use vim_composer::handle_vim_composer_key;
+
 #[cfg(test)]
 pub(crate) use clipboard::cut_input_line_to_clipboard_with;
 

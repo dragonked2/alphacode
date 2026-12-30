@@ -84,6 +84,7 @@ pub fn classify_telemetry_tool_category(name: &str) -> TelemetryToolCategory {
         | "glob"
         | "grep"
         | "alphagrep"
+        | "code_nav"
         | "ls"
         | "conversation_search"
         | "session_search" => TelemetryToolCategory::ReadSearch,
@@ -760,6 +761,20 @@ mod telemetry_helper_tests {
             classify_telemetry_tool_category("mcp__github__issue"),
             TelemetryToolCategory::Mcp
         );
+        assert_eq!(
+            classify_telemetry_tool_category("code_nav"),
+            TelemetryToolCategory::ReadSearch
+        );
+        // Hunt network tools share httpflow/probe's bucket: Other,
+        // not Web (Web drives the research-workflow flag, which is
+        // about web research, not target probing).
+        for tool in ["har", "ws", "graphql", "oob", "httpflow", "probe"] {
+            assert_eq!(
+                classify_telemetry_tool_category(tool),
+                TelemetryToolCategory::Other,
+                "{tool}"
+            );
+        }
     }
 
     #[test]

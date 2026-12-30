@@ -11,3 +11,6 @@
 pub mod metadata;
 
 pub use metadata::{ArtifactMetadata, ArtifactType, Classification, Confidentiality};
+
+#[cfg(test)]
+mod depth_tests;

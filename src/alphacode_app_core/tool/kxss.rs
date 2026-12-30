@@ -81,9 +81,12 @@ impl Tool for KxssTool {
         let params: KxssInput = normalize_kxss_input(&input)?;
         let args = build_args(&params)?;
 
-        let output = super::recon_common::run_bounded(
+        let stdin =
+            super::recon_common::read_list_input(&params.input).map_err(anyhow::Error::msg)?;
+        let output = super::recon_common::run_bounded_with_stdin(
             "kxss",
             &args,
+            stdin,
             super::recon_common::DEFAULT_TOOL_TIMEOUT,
         )
         .await
@@ -111,7 +114,37 @@ impl Tool for KxssTool {
             return Err(anyhow::anyhow!("kxss exited with error: {detail}"));
         }
 
-        let (lines, total, truncated) = super::recon_common::parse_lines(&output.stdout);
+        let mut shaped =
+            super::recon_common::shape_output_lines(&output.stdout, false, false, None);
+        if let Some(ref pattern) = params.pattern {
+            let needle = if params.case_insensitive {
+                pattern.to_lowercase()
+            } else {
+                pattern.clone()
+            };
+            shaped.retain(|line| {
+                let haystack = if params.case_insensitive {
+                    line.to_lowercase()
+                } else {
+                    line.clone()
+                };
+                haystack.contains(&needle) != params.invert
+            });
+        } else if params.invert {
+            shaped.clear();
+        }
+        if let Some(max) = params.max_matches {
+            shaped.truncate(max);
+        }
+        if let Some(ref path) = params.output {
+            super::recon_common::write_output_lines(path, &shaped).map_err(anyhow::Error::msg)?;
+        }
+        let total = shaped.len();
+        let truncated = total > super::recon_common::MAX_OUTPUT_LINES;
+        let lines: Vec<String> = shaped
+            .into_iter()
+            .take(super::recon_common::MAX_OUTPUT_LINES)
+            .collect();
 
         let mut result = format!("kxss found {} matches:\n\n", total);
         for line in &lines {
@@ -170,31 +203,10 @@ fn normalize_kxss_input(input: &Value) -> Result<KxssInput> {
     })
 }
 
-fn build_args(params: &KxssInput) -> Result<Vec<String>> {
-    let mut args = Vec::new();
-
-    args.push(params.input.clone());
-
-    if let Some(ref pattern) = params.pattern {
-        args.push("-p".to_string());
-        args.push(pattern.clone());
-    }
-    if params.case_insensitive {
-        args.push("-i".to_string());
-    }
-    if params.invert {
-        args.push("-v".to_string());
-    }
-    if let Some(max) = params.max_matches {
-        args.push("-m".to_string());
-        args.push(max.to_string());
-    }
-    if let Some(ref output) = params.output {
-        args.push("-o".to_string());
-        args.push(output.clone());
-    }
-
-    Ok(args)
+fn build_args(_params: &KxssInput) -> Result<Vec<String>> {
+    // Real kxss contract: URLs on stdin, no flags. Pattern/case/invert/
+    // max/output are wrapper-side shaping over the reflected-param lines.
+    Ok(Vec::new())
 }
 
 #[cfg(test)]
@@ -210,5 +222,12 @@ mod tests {
             let params = normalize_kxss_input(&payload).expect("normalize");
             assert_eq!(params.input, "urls.txt");
         }
+    }
+
+    #[test]
+    fn build_args_passes_no_invented_flags() {
+        let params = normalize_kxss_input(&serde_json::json!({"input":"urls.txt","pattern":"q"}))
+            .expect("normalize");
+        assert!(build_args(&params).expect("args").is_empty());
     }
 }

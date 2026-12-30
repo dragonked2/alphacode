@@ -517,7 +517,16 @@ impl App {
             return;
         }
         if !remote_model_catalog_snapshot_is_safe(&snapshot) {
-            crate::logging::warn("Refusing to persist an invalid remote model catalog");
+            let signature = format!(
+                "invalid-remote-catalog:{}:{}:{}:{}",
+                snapshot.provider_name.as_deref().unwrap_or(""),
+                snapshot.provider_model.as_deref().unwrap_or(""),
+                snapshot.available_models.len(),
+                snapshot.model_routes.len()
+            );
+            crate::logging::warn_once_signature(&signature, || {
+                "Refusing to persist an invalid remote model catalog".to_string()
+            });
             return;
         }
 

@@ -78,9 +78,12 @@ impl Tool for AnewTool {
         let params: AnewInput = normalize_anew_input(&input)?;
         let args = build_args(&params)?;
 
-        let output = super::recon_common::run_bounded(
+        let stdin =
+            super::recon_common::read_list_input(&params.input).map_err(anyhow::Error::msg)?;
+        let output = super::recon_common::run_bounded_with_stdin(
             "anew",
             &args,
+            stdin,
             super::recon_common::DEFAULT_TOOL_TIMEOUT,
         )
         .await
@@ -108,7 +111,14 @@ impl Tool for AnewTool {
             return Err(anyhow::anyhow!("anew exited with error: {detail}"));
         }
 
-        let (lines, total, truncated) = super::recon_common::parse_lines(&output.stdout);
+        let shaped =
+            super::recon_common::shape_output_lines(&output.stdout, params.sort, false, None);
+        let total = shaped.len();
+        let truncated = total > super::recon_common::MAX_OUTPUT_LINES;
+        let lines: Vec<String> = shaped
+            .into_iter()
+            .take(super::recon_common::MAX_OUTPUT_LINES)
+            .collect();
 
         let mut result = format!("anew found {} unique entries:\n\n", total);
         for line in &lines {
@@ -158,23 +168,15 @@ fn normalize_anew_input(input: &Value) -> Result<AnewInput> {
 }
 
 fn build_args(params: &AnewInput) -> Result<Vec<String>> {
+    // Real anew contract: stdin is the candidate list, the optional
+    // positional is the file to append new lines to. There are no
+    // -a/-u/-s flags; append+unique are the tool's inherent semantics
+    // and sort is shaped by the wrapper after capture.
     let mut args = Vec::new();
-
-    args.push(params.input.clone());
-
     if let Some(ref output) = params.output {
         args.push(output.clone());
     }
-    if params.append {
-        args.push("-a".to_string());
-    }
-    if params.unique {
-        args.push("-u".to_string());
-    }
-    if params.sort {
-        args.push("-s".to_string());
-    }
-
+    let _ = (params.append, params.unique);
     Ok(args)
 }
 
@@ -191,5 +193,17 @@ mod tests {
             let params = normalize_anew_input(&payload).expect("normalize");
             assert_eq!(params.input, "urls.txt");
         }
+    }
+
+    #[test]
+    fn build_args_is_output_positional_only() {
+        let params = normalize_anew_input(
+            &serde_json::json!({"input":"urls.txt","output":"seen.txt","sort":true}),
+        )
+        .expect("normalize");
+        assert_eq!(
+            build_args(&params).expect("args"),
+            vec!["seen.txt".to_string()]
+        );
     }
 }

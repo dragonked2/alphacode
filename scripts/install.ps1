@@ -27,8 +27,8 @@
 #   $env:ALPHACODE_VERSION = 'v1.1.26' (Cargo.toml version at review-28).
 #   A checksum cannot be pinned in-script (it differs per release/asset);
 #   it is fetched from the same release (SHA256SUMS) and verified below.
-#   Set $env:ALPHACODE_REQUIRE_CHECKSUM = '1' to make a missing checksum a
-#   hard failure instead of a warning.
+#   A missing checksum is a hard failure by default, matching the in-app
+#   updater. The only opt-out is $env:ALPHACODE_ALLOW_UNVERIFIED = '1'.
 #   ALPHACODE_BIN_DIR, ALPHACODE_SCOPE (User|Machine), ALPHACODE_SOURCE_REF,
 #   ALPHACODE_ARCH (x86_64|arm64, forces the architecture).
 #
@@ -800,10 +800,10 @@ function Get-AlphacodeReleaseStage {
       if ($name -eq $Asset) { $expectedHash = $parts[0].ToLowerInvariant(); break }
     }
   } catch {
-    if ($env:ALPHACODE_REQUIRE_CHECKSUM) {
-      Stop-AlphacodeInstall 'Could not fetch SHA256SUMS and ALPHACODE_REQUIRE_CHECKSUM is set; refusing to install an unverifiable download.'
+    if ($env:ALPHACODE_ALLOW_UNVERIFIED -ne '1') {
+      Stop-AlphacodeInstall 'Could not fetch SHA256SUMS; refusing to install an unverifiable download (set ALPHACODE_ALLOW_UNVERIFIED=1 to override).'
     }
-    Write-AlphacodeWarn 'Could not fetch SHA256SUMS (offline or proxy?); continuing unverified.'
+    Write-AlphacodeWarn 'ALPHACODE_ALLOW_UNVERIFIED=1: could not fetch SHA256SUMS; installing UNVERIFIED.'
   }
 
   if ($expectedHash) {
@@ -815,10 +815,10 @@ function Get-AlphacodeReleaseStage {
     }
     Write-AlphacodeOk 'Checksum verified.'
   } else {
-    if ($env:ALPHACODE_REQUIRE_CHECKSUM) {
-      Stop-AlphacodeInstall "No published checksum found for $Asset and ALPHACODE_REQUIRE_CHECKSUM is set; refusing to install an unverified download."
+    if ($env:ALPHACODE_ALLOW_UNVERIFIED -ne '1') {
+      Stop-AlphacodeInstall "No published checksum found for $Asset; refusing to install an unverified download (set ALPHACODE_ALLOW_UNVERIFIED=1 to override)."
     }
-    Write-AlphacodeWarn "No published checksum found for $Asset; this download is unverified."
+    Write-AlphacodeWarn "ALPHACODE_ALLOW_UNVERIFIED=1: no published checksum for $Asset; installing UNVERIFIED."
   }
 
   # --- Extract ----------------------------------------------------------------

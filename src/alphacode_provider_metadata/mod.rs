@@ -605,6 +605,33 @@ mod tests {
     }
 
     #[test]
+    fn trustedrouter_profile_uses_trustedrouter_chat_api() {
+        assert_eq!(
+            TRUSTEDROUTER_PROFILE.api_base,
+            "https://api.trustedrouter.com/v1"
+        );
+        assert_eq!(TRUSTEDROUTER_PROFILE.api_key_env, "TRUSTEDROUTER_API_KEY");
+        assert_eq!(
+            TRUSTEDROUTER_PROFILE.default_model,
+            Some("deepseek/deepseek-v4-flash")
+        );
+        const { assert!(TRUSTEDROUTER_PROFILE.requires_api_key) };
+
+        for provider in [
+            "trustedrouter",
+            "trustedrouter.com",
+            "trusted-router",
+            "TrustedRouter",
+        ] {
+            assert!(matches!(
+                resolve_login_provider_loose(provider).map(|descriptor| descriptor.target),
+                Some(LoginProviderTarget::OpenAiCompatible(profile))
+                    if profile.id == "trustedrouter"
+            ));
+        }
+    }
+
+    #[test]
     fn anubisrouter_profile_uses_documented_configuration() {
         assert_eq!(
             ANUBISROUTER_PROFILE.api_base,

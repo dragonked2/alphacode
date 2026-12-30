@@ -98,6 +98,18 @@ async fn connect_owned_chat_once(
     Ok((client, session_id))
 }
 
+/// Cap on retained live tool cards. Enforced on *every* push path:
+/// previously only ToolStart capped, so ToolExec/ToolDone for unknown
+/// ids grew the vec (and every 10 Hz snapshot) without bound.
+const MAX_LIVE_TOOLS: usize = 64;
+
+fn push_live_tool(tools: &mut Vec<LiveToolCall>, tool: LiveToolCall) {
+    tools.push(tool);
+    while tools.len() > MAX_LIVE_TOOLS {
+        tools.remove(0);
+    }
+}
+
 pub(super) fn apply_owned_server_event(
     state: &Arc<Mutex<OwnedChat>>,
     event: ServerEvent,
@@ -194,19 +206,19 @@ pub(super) fn apply_owned_server_event(
                 existing.name = name;
                 existing.status = "pending".to_string();
             } else {
-                guard.live_tools.push(LiveToolCall {
-                    id,
-                    name,
-                    args_raw: String::new(),
-                    args: None,
-                    output: String::new(),
-                    error: None,
-                    metadata: None,
-                    status: "pending".to_string(),
-                });
-                if guard.live_tools.len() > 64 {
-                    guard.live_tools.remove(0);
-                }
+                push_live_tool(
+                    &mut guard.live_tools,
+                    LiveToolCall {
+                        id,
+                        name,
+                        args_raw: String::new(),
+                        args: None,
+                        output: String::new(),
+                        error: None,
+                        metadata: None,
+                        status: "pending".to_string(),
+                    },
+                );
             }
             None
         }
@@ -231,16 +243,19 @@ pub(super) fn apply_owned_server_event(
                     existing.args = Some(parsed);
                 }
             } else {
-                guard.live_tools.push(LiveToolCall {
-                    id,
-                    name,
-                    args_raw: String::new(),
-                    args: None,
-                    output: String::new(),
-                    error: None,
-                    metadata: None,
-                    status: "running".to_string(),
-                });
+                push_live_tool(
+                    &mut guard.live_tools,
+                    LiveToolCall {
+                        id,
+                        name,
+                        args_raw: String::new(),
+                        args: None,
+                        output: String::new(),
+                        error: None,
+                        metadata: None,
+                        status: "running".to_string(),
+                    },
+                );
             }
             None
         }
@@ -261,16 +276,19 @@ pub(super) fn apply_owned_server_event(
                 existing.metadata = metadata;
                 existing.status = status;
             } else {
-                guard.live_tools.push(LiveToolCall {
-                    id,
-                    name,
-                    args_raw: String::new(),
-                    args: None,
-                    output: cleaned_output,
-                    error,
-                    metadata,
-                    status,
-                });
+                push_live_tool(
+                    &mut guard.live_tools,
+                    LiveToolCall {
+                        id,
+                        name,
+                        args_raw: String::new(),
+                        args: None,
+                        output: cleaned_output,
+                        error,
+                        metadata,
+                        status,
+                    },
+                );
             }
             None
         }
@@ -880,6 +898,51 @@ pub(super) async fn handle_idle_control(
             let result = clear_steers_for_turn(client, state).await;
             let _ = reply.send(result);
         }
+        OwnedControl::SetDispatchPolicy {
+            mode,
+            allowed_tools,
+            one_shot,
+            clear,
+            reply,
+        } => {
+            let id = client.alloc_id();
+            if let Err(err) = client
+                .send_request(&Request::SetDispatchPolicy {
+                    id,
+                    mode,
+                    allowed_tools,
+                    one_shot,
+                    clear,
+                })
+                .await
+            {
+                let _ = reply.send(Err(format!("{err:#}")));
+                return Err(err);
+            }
+            await_control_reply(
+                reply,
+                Duration::from_secs(4),
+                "SetDispatchPolicy timed out",
+                async {
+                    loop {
+                        match client.read_event().await? {
+                            ServerEvent::Done { id: done_id } if done_id == id => {
+                                return Ok::<_, anyhow::Error>(
+                                    json!({"dispatch_policy_applied": true}),
+                                );
+                            }
+                            ServerEvent::Error {
+                                id: eid, message, ..
+                            } if eid == id => bail!(message),
+                            other => {
+                                let _ = apply_owned_server_event(state, other);
+                            }
+                        }
+                    }
+                },
+            )
+            .await;
+        }
     }
     Ok(())
 }
@@ -1080,6 +1143,31 @@ pub(super) async fn run_owned_chat(
                         OwnedControl::SetServiceTier { reply, .. }
                         | OwnedControl::SetTransport { reply, .. } => {
                             let _ = reply.send(Err("Session is busy; wait for the turn to finish".to_string()));
+                        }
+                        OwnedControl::SetDispatchPolicy {
+                            mode,
+                            allowed_tools,
+                            one_shot,
+                            clear,
+                            reply,
+                        } => {
+                            // A mode change mid-turn is legitimate: it
+                            // gates subsequent tool calls. Fire and
+                            // report send success; the daemon acks on
+                            // the event stream the busy loop owns.
+                            let id = client.alloc_id();
+                            let result = client
+                                .send_request(&Request::SetDispatchPolicy {
+                                    id,
+                                    mode,
+                                    allowed_tools,
+                                    one_shot,
+                                    clear,
+                                })
+                                .await
+                                .map(|()| json!({"dispatch_policy_applied": true}))
+                                .map_err(|err| format!("{err:#}"));
+                            let _ = reply.send(result);
                         }
                     }
                     continue;

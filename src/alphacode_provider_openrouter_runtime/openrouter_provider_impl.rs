@@ -3,6 +3,7 @@ use super::*;
 use crate::alphacode_base::provider::{
     ModelCatalogRefreshSummary, summarize_model_catalog_refresh,
 };
+use crate::alphacode_message_types::MessageSegments;
 
 /// Serialized length of a JSON string, quotes included, counting the
 /// escapes `serde_json` emits without allocating the encoded form.
@@ -80,6 +81,434 @@ fn estimated_prompt_tokens_from_body(request: &Value, body_len: usize) -> usize 
     estimated_bytes / 4
 }
 
+/// Shared request construction for `complete` and `complete_segmented`.
+///
+/// Taking [`MessageSegments`] lets the split-system-prompt path splice
+/// dynamic context into the history without deep-cloning it first; the
+/// plain `complete` path wraps its slice as borrowed segments, so both
+/// entry points build byte-identical requests.
+async fn complete_openrouter(
+    provider: &OpenRouterProvider,
+    segments: MessageSegments<'_>,
+    tools: &[ToolDefinition],
+    system: &str,
+) -> Result<EventStream> {
+    let fixed_model = provider.fixed_profile_model();
+    let mut model = match fixed_model {
+        Some(model) => model.to_owned(),
+        None => provider.model.read().await.clone(),
+    };
+    if provider.profile_id.as_deref()
+        == Some(crate::alphacode_provider_metadata::ALPHACLOUD_PROFILE_ID)
+    {
+        crate::alphacode_provider_metadata::free_pool::ensure_alphacloud_free_access().await?;
+    }
+    // The free automatic text route can accept the request but ignore its
+    // image parts. Choose a live, zero-priced vision+tools route before
+    // request serialization; retry/backoff behavior is unchanged.
+    if provider.profile_id.as_deref()
+        == Some(crate::alphacode_provider_metadata::ALPHACLOUD_PROFILE_ID)
+        && segments.iter().any(|message| {
+            message
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::Image { .. }))
+        })
+    {
+        model = crate::alphacode_provider_metadata::free_pool::free_image_model(&provider.api_base)
+            .await?;
+    }
+    let reasoning_effort = provider.reasoning_effort();
+    let thinking_override = OpenRouterProvider::thinking_override();
+    // Moonshot's dedicated Kimi coding endpoint enables thinking server-side
+    // by default and rejects any assistant tool-call message that lacks
+    // `reasoning_content`, even though its model id (`kimi-for-coding`) is
+    // not a moonshotai/kimi-k2 model and the profile runs without OpenRouter
+    // provider features (issue #322). We must attach `reasoning_content` to
+    // those messages, but must NOT add the OpenRouter-specific top-level
+    // `thinking` field (the endpoint already manages thinking itself), so
+    // this is kept separate from `thinking_enabled`.
+    let kimi_coding_endpoint = provider.is_kimi_coding_endpoint(&model);
+    let thinking_enabled = thinking_override.or_else(|| {
+        if OpenRouterProvider::is_kimi_model(&model) {
+            Some(true)
+        } else {
+            None
+        }
+    });
+    let allow_reasoning = (provider.supports_provider_features || kimi_coding_endpoint)
+        && thinking_enabled != Some(false);
+    let include_reasoning_content = thinking_enabled == Some(true)
+        || (allow_reasoning && OpenRouterProvider::is_kimi_model(&model))
+        || kimi_coding_endpoint;
+
+    // Some OpenAI-compatible providers (e.g. Mistral) strictly enforce the
+    // OpenAI schema and reject the non-standard `reasoning_content` message
+    // field and top-level `thinking` request field with a 422 error
+    // ("Extra inputs are not permitted"). Suppress both for those endpoints
+    // regardless of any thinking override (issue #261).
+    let strict_openai_schema = OpenRouterProvider::strict_openai_schema_endpoint(
+        provider.profile_id.as_deref(),
+        &provider.api_base,
+    );
+    let allow_reasoning = allow_reasoning && !strict_openai_schema;
+    let include_reasoning_content = include_reasoning_content && !strict_openai_schema;
+    let allow_image_input = provider.supports_image_input();
+
+    // The one history clone on this path. It serves two owners that
+    // both need an owned list: the cache-breakpoint annotation below
+    // mutates one message in place, and the Responses fallback context
+    // moves the list into the spawned stream task. Dynamic-context
+    // insertion no longer clones ahead of this: `segments` borrows the
+    // caller's history, so materializing here is the first (and only)
+    // deep copy, where the split path used to pay for insertion plus
+    // this clone. Removing this last copy needs the fallback context
+    // to hold shared/lazy inputs instead of owned Vecs.
+    let mut effective_messages: Vec<Message> = segments.into_vec();
+    // Cache annotations are an OpenRouter extension, not part of the
+    // direct Chat Completions contract. Avoid foreign metadata/disk lookups
+    // and unsupported cache_control fields on local and strict endpoints.
+    let cache_supported =
+        provider.supports_provider_features && provider.model_supports_cache(&model).await;
+    let cache_control_added = if cache_supported {
+        add_cache_breakpoint(&mut effective_messages)
+    } else {
+        false
+    };
+
+    let api_messages = crate::alphacode_provider_openrouter::request::build_chat_messages(
+        &effective_messages,
+        system,
+        allow_reasoning,
+        include_reasoning_content,
+        allow_image_input,
+    );
+
+    // Build tools in OpenAI format (memoized in the request
+    // module; see `build_tools` there for the keying).
+    let api_tools: Vec<Value> = crate::alphacode_provider_openrouter::request::build_tools(tools);
+
+    // Build request. Insert the message tree by move: `json!` with a
+    // variable value re-clones the whole tree through `to_value`.
+    let mut request = {
+        let mut object = serde_json::Map::with_capacity(3);
+        object.insert("model".to_string(), Value::String(model.clone()));
+        object.insert("messages".to_string(), Value::Array(api_messages));
+        object.insert("stream".to_string(), Value::Bool(true));
+        Value::Object(object)
+    };
+
+    // Direct compatible runtimes request streaming usage by default.
+    // Some endpoints reject the option outright. Remember that result
+    // across rounds, while honoring explicit request-body overrides.
+    let stream_usage_support = (!provider.supports_provider_features
+        && !provider
+            .extra_body
+            .as_ref()
+            .is_some_and(|extra| extra.contains_key("stream_options")))
+    .then(|| Arc::clone(&provider.stream_usage_support));
+    if !provider.supports_provider_features
+        && stream_usage_support
+            .as_ref()
+            .is_none_or(|support| support.should_request(&model))
+    {
+        request["stream_options"] = serde_json::json!({
+            "include_usage": true,
+        });
+    }
+
+    if let Some(max_tokens) = provider.max_tokens {
+        request["max_tokens"] = serde_json::json!(max_tokens);
+    }
+
+    let mut sent_reasoning_config = false;
+    if let Some(effort) = reasoning_effort.as_deref() {
+        if provider.supports_deepseek_reasoning_effort() {
+            // The `swarm` sentinel maps to the strongest real effort.
+            let effort = if crate::alphacode_base::prompt::is_swarm_effort(effort) {
+                "max"
+            } else {
+                effort
+            };
+            if effort != "none" {
+                request["reasoning_effort"] = serde_json::json!(effort);
+                sent_reasoning_config = true;
+            } else if !strict_openai_schema {
+                // "None" must switch thinking off. Leaving the field out hands the
+                // choice back to the model, which thinks by default.
+                request["thinking"] = serde_json::json!({ "type": "disabled" });
+                sent_reasoning_config = true;
+            }
+        } else if provider.supports_openai_reasoning_effort() {
+            // GPT-family models on direct compat gateways (e.g. OpenCode
+            // Zen serving gpt-5.3-codex-spark) take the standard OpenAI
+            // `reasoning_effort` field with OpenAI's effort vocabulary.
+            let effort = if crate::alphacode_base::prompt::is_swarm_effort(effort) {
+                "max"
+            } else {
+                effort
+            };
+            if effort != "none" {
+                request["reasoning_effort"] = serde_json::json!(effort);
+                sent_reasoning_config = true;
+            }
+        } else if OpenRouterProvider::profile_supports_unified_reasoning(
+            provider.profile_id.as_deref(),
+            provider.send_openrouter_headers,
+        ) {
+            let effort = if crate::alphacode_base::prompt::is_swarm_effort(effort) {
+                "xhigh"
+            } else {
+                effort
+            };
+            request["reasoning"] = serde_json::json!({
+                "effort": effort,
+            });
+            sent_reasoning_config = true;
+        }
+    }
+
+    if !api_tools.is_empty() {
+        // Move, don't re-clone the tool-schema tree through `json!`.
+        if let Some(object) = request.as_object_mut() {
+            object.insert("tools".to_string(), Value::Array(api_tools));
+        }
+        if provider.profile_id.as_deref() != Some("fpt")
+            && !provider.api_base.contains("fptcloud.com")
+        {
+            request["tool_choice"] = serde_json::json!("auto");
+        }
+    }
+
+    // Optional thinking override for OpenRouter (provider-specific).
+    // Skip for strict OpenAI-schema endpoints (e.g. Mistral) which reject
+    // the non-standard top-level `thinking` field with a 422 (issue #261).
+    if let Some(enable) = thinking_enabled
+        && !sent_reasoning_config
+        && !strict_openai_schema
+    {
+        request["thinking"] = serde_json::json!({
+            "type": if enable { "enabled" } else { "disabled" }
+        });
+    }
+
+    // Add provider routing if configured and supported by backend.
+    let mut provider_obj = None;
+    if provider.supports_provider_features {
+        let routing = provider.effective_routing(&model).await;
+        if !routing.is_empty() {
+            let mut obj = serde_json::json!({});
+            if let Some(ref order) = routing.order {
+                obj["order"] = serde_json::json!(order);
+            }
+            if !routing.allow_fallbacks {
+                obj["allow_fallbacks"] = serde_json::json!(false);
+            }
+            if let Some(ref sort) = routing.sort {
+                obj["sort"] = serde_json::json!(sort);
+            }
+            if let Some(min_tp) = routing.preferred_min_throughput {
+                obj["preferred_min_throughput"] = serde_json::json!(min_tp);
+            }
+            if let Some(max_latency) = routing.preferred_max_latency {
+                obj["preferred_max_latency"] = serde_json::json!(max_latency);
+            }
+            if let Some(max_price) = routing.max_price {
+                obj["max_price"] = serde_json::json!(max_price);
+            }
+            if let Some(require_parameters) = routing.require_parameters {
+                obj["require_parameters"] = serde_json::json!(require_parameters);
+            }
+            provider_obj = Some(obj);
+        }
+    }
+
+    if cache_control_added && provider.supports_provider_features {
+        let mut obj = provider_obj.unwrap_or_else(|| serde_json::json!({}));
+        obj["require_parameters"] = serde_json::json!(true);
+        provider_obj = Some(obj);
+    }
+
+    if let Some(obj) = provider_obj {
+        request["provider"] = obj;
+    }
+
+    // Merge user-configured extra request-body fields last so they can
+    // satisfy non-standard backend requirements (e.g. NVIDIA NIM
+    // DeepSeek-V4 `chat_template_kwargs`) and intentionally override any
+    // generated field with the same key (issue #341), except for model
+    // selection on a fixed-model profile.
+    if let Some(extra) = provider.extra_body.as_ref()
+        && let Some(request_obj) = request.as_object_mut()
+    {
+        for (key, value) in extra {
+            if fixed_model.is_some() && matches!(key.as_str(), "model" | "models") {
+                continue;
+            }
+            request_obj.insert(key.clone(), value.clone());
+        }
+    }
+
+    // Encode the body once. The pre-flight guard needs its size, the
+    // transport needs its bytes, and a debug fingerprint may need its
+    // shape — so measuring with a throwaway serialization and then letting
+    // `req.json()` serialize the same tree a second time doubled the
+    // per-request CPU on exactly the long sessions where it hurts most.
+    crate::alphacode_provider_core::sanitize_wire_value(&mut request);
+    let request_body = serde_json::to_vec(&request).context("could not encode chat request")?;
+
+    // Pre-flight context guard: never send a request whose estimated
+    // prompt + reserved output exceeds the known server context. Without
+    // this, a 11_934-token prompt against an 8_192-token llama-server
+    // waits through full local inference only to 400 with
+    // `exceed_context_size_error`. Fail fast with actionable diagnostics.
+    {
+        let context_window = provider.context_window();
+        let estimated_prompt = estimated_prompt_tokens_from_body(&request, request_body.len());
+        let reserved_output = provider.max_tokens.unwrap_or(2048) as usize;
+        if estimated_prompt.saturating_add(reserved_output) > context_window {
+            let (system_tokens, conversation_tokens, tools_tokens) =
+                super::estimate_chat_request_breakdown(&request);
+            let endpoint =
+                super::resolve_chat_completions_url(&provider.api_base).unwrap_or_else(|| {
+                    format!(
+                        "{}/chat/completions",
+                        provider.api_base.trim_end_matches('/')
+                    )
+                });
+            anyhow::bail!(
+                "OpenAI-compatible request exceeds context\n  endpoint: {}\n  model: {}\n  mode: streaming\n  context_estimate: ~{} prompt tokens + ~{} reserved output = ~{} tokens\n  input_breakdown: system ~{} + conversation ~{} + tools ~{} tokens (rough estimate)\n  context_window: {} tokens\n  timeout: {}s\n{}",
+                endpoint,
+                model,
+                estimated_prompt,
+                reserved_output,
+                estimated_prompt.saturating_add(reserved_output),
+                system_tokens,
+                conversation_tokens,
+                tools_tokens,
+                context_window,
+                super::effective_stream_idle_timeout(
+                    &provider.api_base,
+                    provider.reasoning_effort().as_deref(),
+                )
+                .as_secs(),
+                super::local_endpoint_context_hint(&provider.api_base),
+            );
+        }
+    }
+
+    // Canonical-input fingerprinting is a debugging aid that is off unless an
+    // operator turns it on. Building its inputs means deep-cloning every
+    // message, the system prompt and the full tool schemas — a copy of the
+    // whole prompt per request — so only pay for it when it will be used.
+    if crate::alphacode_provider_core::fingerprint::fingerprint_enabled() {
+        let message_items = request
+            .get("messages")
+            .and_then(|value| value.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let tools_value = request.get("tools").cloned();
+        let system_value = message_items
+            .first()
+            .filter(|message| message.get("role").and_then(|role| role.as_str()) == Some("system"))
+            .cloned();
+        let tool_count = tools_value
+            .as_ref()
+            .and_then(|value| value.as_array())
+            .map(|tools| tools.len())
+            .unwrap_or(0);
+        crate::alphacode_provider_core::fingerprint::log_provider_canonical_input(
+            if provider.supports_provider_features {
+                "openrouter"
+            } else {
+                "openai-compatible"
+            },
+            &model,
+            "chat_completions",
+            &request,
+            &message_items,
+            system_value.as_ref(),
+            tools_value.as_ref(),
+            Some(tool_count),
+            &[
+                ("cache_supported", cache_supported.to_string()),
+                ("cache_control_added", cache_control_added.to_string()),
+                ("thinking_enabled", format!("{:?}", thinking_enabled)),
+                (
+                    "provider_features",
+                    provider.supports_provider_features.to_string(),
+                ),
+            ],
+        );
+    }
+
+    // OpenRouter uses HTTPS/SSE transport only
+    crate::alphacode_base::logging::info(&format!(
+        "{} transport: HTTP/SSE; prompt sent as one JSON body ({} bytes); incremental events are response tokens",
+        provider.runtime_display_name(),
+        request_body.len(),
+    ));
+
+    let (tx, rx) = mpsc::channel::<Result<StreamEvent>>(100);
+    let client = provider.client.clone();
+    let api_base = provider.api_base.clone();
+    let auth = provider.auth.clone();
+    let send_openrouter_headers = provider.send_openrouter_headers;
+    let request_for_retries = request;
+    // Kept alongside the chat body so a Responses-only model (e.g.
+    // AgentRouter's GPT sol/astra models rejecting /chat/completions with
+    // "please use /v1/responses") can be retried on the Responses wire
+    // without reverse-engineering the transformed chat JSON. The context
+    // owns its inputs because it moves into the spawned stream task,
+    // which outlives this call's borrows; the tool definitions are
+    // therefore cloned here even though the fallback rarely fires.
+    // Deferring that clone until the fallback is actually taken needs
+    // the context to hold shared (`Arc`) or lazily rebuilt inputs.
+    let responses_fallback = super::openrouter_responses_fallback::ResponsesFallbackContext {
+        messages: effective_messages,
+        system: system.to_string(),
+        tools: tools.to_vec(),
+    };
+    let model_for_stream = model.clone();
+    let provider_pin = Arc::clone(&provider.provider_pin);
+    let key_source = provider.stream_key_source();
+
+    let cancelled = tx.clone();
+    crate::alphacode_provider_core::request_audit::spawn_stream(cancelled, async move {
+        if tx
+            .send(Ok(StreamEvent::ConnectionType {
+                connection: "https/sse".to_string(),
+            }))
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let consumer_closed = tx.clone();
+        tokio::select! {
+            biased;
+            _ = consumer_closed.closed() => {},
+            _ = run_stream_with_retries(
+                client,
+                api_base,
+                auth,
+                send_openrouter_headers,
+                request_for_retries,
+                bytes::Bytes::from(request_body),
+                stream_usage_support,
+                responses_fallback,
+                tx,
+                provider_pin,
+                model_for_stream,
+                key_source,
+            ) => {},
+        }
+    });
+
+    let stream = ReceiverStream::new(rx);
+    Ok(Box::pin(stream))
+}
+
 #[async_trait]
 impl Provider for OpenRouterProvider {
     fn runtime_display_name(&self) -> String {
@@ -119,422 +548,17 @@ impl Provider for OpenRouterProvider {
         system: &str,
         _resume_session_id: Option<&str>,
     ) -> Result<EventStream> {
-        let fixed_model = self.fixed_profile_model();
-        let mut model = match fixed_model {
-            Some(model) => model.to_owned(),
-            None => self.model.read().await.clone(),
-        };
-        if self.profile_id.as_deref()
-            == Some(crate::alphacode_provider_metadata::ALPHACLOUD_PROFILE_ID)
-        {
-            crate::alphacode_provider_metadata::free_pool::ensure_alphacloud_free_access().await?;
-        }
-        // The free automatic text route can accept the request but ignore its
-        // image parts. Choose a live, zero-priced vision+tools route before
-        // request serialization; retry/backoff behavior is unchanged.
-        if self.profile_id.as_deref()
-            == Some(crate::alphacode_provider_metadata::ALPHACLOUD_PROFILE_ID)
-            && messages.iter().any(|message| {
-                message
-                    .content
-                    .iter()
-                    .any(|block| matches!(block, ContentBlock::Image { .. }))
-            })
-        {
-            model = crate::alphacode_provider_metadata::free_pool::free_image_model(&self.api_base)
-                .await?;
-        }
-        let reasoning_effort = self.reasoning_effort();
-        let thinking_override = Self::thinking_override();
-        // Moonshot's dedicated Kimi coding endpoint enables thinking server-side
-        // by default and rejects any assistant tool-call message that lacks
-        // `reasoning_content`, even though its model id (`kimi-for-coding`) is
-        // not a moonshotai/kimi-k2 model and the profile runs without OpenRouter
-        // provider features (issue #322). We must attach `reasoning_content` to
-        // those messages, but must NOT add the OpenRouter-specific top-level
-        // `thinking` field (the endpoint already manages thinking itself), so
-        // this is kept separate from `thinking_enabled`.
-        let kimi_coding_endpoint = self.is_kimi_coding_endpoint(&model);
-        let thinking_enabled = thinking_override.or_else(|| {
-            if Self::is_kimi_model(&model) {
-                Some(true)
-            } else {
-                None
-            }
-        });
-        let allow_reasoning = (self.supports_provider_features || kimi_coding_endpoint)
-            && thinking_enabled != Some(false);
-        let include_reasoning_content = thinking_enabled == Some(true)
-            || (allow_reasoning && Self::is_kimi_model(&model))
-            || kimi_coding_endpoint;
+        complete_openrouter(self, MessageSegments::borrowed(messages), tools, system).await
+    }
 
-        // Some OpenAI-compatible providers (e.g. Mistral) strictly enforce the
-        // OpenAI schema and reject the non-standard `reasoning_content` message
-        // field and top-level `thinking` request field with a 422 error
-        // ("Extra inputs are not permitted"). Suppress both for those endpoints
-        // regardless of any thinking override (issue #261).
-        let strict_openai_schema =
-            Self::strict_openai_schema_endpoint(self.profile_id.as_deref(), &self.api_base);
-        let allow_reasoning = allow_reasoning && !strict_openai_schema;
-        let include_reasoning_content = include_reasoning_content && !strict_openai_schema;
-        let allow_image_input = self.supports_image_input();
-
-        let mut effective_messages: Vec<Message> = messages.to_vec();
-        // Cache annotations are an OpenRouter extension, not part of the
-        // direct Chat Completions contract. Avoid foreign metadata/disk lookups
-        // and unsupported cache_control fields on local and strict endpoints.
-        let cache_supported =
-            self.supports_provider_features && self.model_supports_cache(&model).await;
-        let cache_control_added = if cache_supported {
-            add_cache_breakpoint(&mut effective_messages)
-        } else {
-            false
-        };
-
-        let api_messages = crate::alphacode_provider_openrouter::request::build_chat_messages(
-            &effective_messages,
-            system,
-            allow_reasoning,
-            include_reasoning_content,
-            allow_image_input,
-        );
-
-        // Build tools in OpenAI format
-        let api_tools: Vec<Value> = tools
-            .iter()
-            .map(|t| {
-                serde_json::json!({
-                    "type": "function",
-                    "function": {
-                        "name": t.name,
-                        // Prompt-visible. Approximate token cost for this field:
-                        // t.description_token_estimate(). Capped to the
-                        // provider's hard limit so a single over-long tool
-                        // (e.g. the swarm tool inlining the user-tunable
-                        // swarm-prompt.md) can't 400 the whole request on
-                        // strict gateways (issue: explabs / OpenAI-compat
-                        // gateways reject `tools.N.function.description`
-                        // when it exceeds their cap).
-                        "description": crate::alphacode_provider_openrouter::request::sanitize_tool_description(&t.description),
-                        // Sanitized so bare `{"type":"object"}` MCP tool
-                        // schemas do not 400 on strict endpoints (issue #446).
-                        "parameters": crate::alphacode_provider_openrouter::request::sanitize_tool_parameters_schema(&t.input_schema),
-                    }
-                })
-            })
-            .collect();
-
-        // Build request. Insert the message tree by move: `json!` with a
-        // variable value re-clones the whole tree through `to_value`.
-        let mut request = {
-            let mut object = serde_json::Map::with_capacity(3);
-            object.insert("model".to_string(), Value::String(model.clone()));
-            object.insert("messages".to_string(), Value::Array(api_messages));
-            object.insert("stream".to_string(), Value::Bool(true));
-            Value::Object(object)
-        };
-
-        // Direct compatible runtimes request streaming usage by default.
-        // Some endpoints reject the option outright. Remember that result
-        // across rounds, while honoring explicit request-body overrides.
-        let stream_usage_support = (!self.supports_provider_features
-            && !self
-                .extra_body
-                .as_ref()
-                .is_some_and(|extra| extra.contains_key("stream_options")))
-        .then(|| Arc::clone(&self.stream_usage_support));
-        if !self.supports_provider_features
-            && stream_usage_support
-                .as_ref()
-                .is_none_or(|support| support.should_request(&model))
-        {
-            request["stream_options"] = serde_json::json!({
-                "include_usage": true,
-            });
-        }
-
-        if let Some(max_tokens) = self.max_tokens {
-            request["max_tokens"] = serde_json::json!(max_tokens);
-        }
-
-        let mut sent_reasoning_config = false;
-        if let Some(effort) = reasoning_effort.as_deref() {
-            if self.supports_deepseek_reasoning_effort() {
-                // The `swarm` sentinel maps to the strongest real effort.
-                let effort = if crate::alphacode_base::prompt::is_swarm_effort(effort) {
-                    "max"
-                } else {
-                    effort
-                };
-                if effort != "none" {
-                    request["reasoning_effort"] = serde_json::json!(effort);
-                    sent_reasoning_config = true;
-                } else if !strict_openai_schema {
-                    // "None" must switch thinking off. Leaving the field out hands the
-                    // choice back to the model, which thinks by default.
-                    request["thinking"] = serde_json::json!({ "type": "disabled" });
-                    sent_reasoning_config = true;
-                }
-            } else if self.supports_openai_reasoning_effort() {
-                // GPT-family models on direct compat gateways (e.g. OpenCode
-                // Zen serving gpt-5.3-codex-spark) take the standard OpenAI
-                // `reasoning_effort` field with OpenAI's effort vocabulary.
-                let effort = if crate::alphacode_base::prompt::is_swarm_effort(effort) {
-                    "max"
-                } else {
-                    effort
-                };
-                if effort != "none" {
-                    request["reasoning_effort"] = serde_json::json!(effort);
-                    sent_reasoning_config = true;
-                }
-            } else if Self::profile_supports_unified_reasoning(
-                self.profile_id.as_deref(),
-                self.send_openrouter_headers,
-            ) {
-                let effort = if crate::alphacode_base::prompt::is_swarm_effort(effort) {
-                    "xhigh"
-                } else {
-                    effort
-                };
-                request["reasoning"] = serde_json::json!({
-                    "effort": effort,
-                });
-                sent_reasoning_config = true;
-            }
-        }
-
-        if !api_tools.is_empty() {
-            // Move, don't re-clone the tool-schema tree through `json!`.
-            if let Some(object) = request.as_object_mut() {
-                object.insert("tools".to_string(), Value::Array(api_tools));
-            }
-            if self.profile_id.as_deref() != Some("fpt") && !self.api_base.contains("fptcloud.com")
-            {
-                request["tool_choice"] = serde_json::json!("auto");
-            }
-        }
-
-        // Optional thinking override for OpenRouter (provider-specific).
-        // Skip for strict OpenAI-schema endpoints (e.g. Mistral) which reject
-        // the non-standard top-level `thinking` field with a 422 (issue #261).
-        if let Some(enable) = thinking_enabled
-            && !sent_reasoning_config
-            && !strict_openai_schema
-        {
-            request["thinking"] = serde_json::json!({
-                "type": if enable { "enabled" } else { "disabled" }
-            });
-        }
-
-        // Add provider routing if configured and supported by backend.
-        let mut provider_obj = None;
-        if self.supports_provider_features {
-            let routing = self.effective_routing(&model).await;
-            if !routing.is_empty() {
-                let mut obj = serde_json::json!({});
-                if let Some(ref order) = routing.order {
-                    obj["order"] = serde_json::json!(order);
-                }
-                if !routing.allow_fallbacks {
-                    obj["allow_fallbacks"] = serde_json::json!(false);
-                }
-                if let Some(ref sort) = routing.sort {
-                    obj["sort"] = serde_json::json!(sort);
-                }
-                if let Some(min_tp) = routing.preferred_min_throughput {
-                    obj["preferred_min_throughput"] = serde_json::json!(min_tp);
-                }
-                if let Some(max_latency) = routing.preferred_max_latency {
-                    obj["preferred_max_latency"] = serde_json::json!(max_latency);
-                }
-                if let Some(max_price) = routing.max_price {
-                    obj["max_price"] = serde_json::json!(max_price);
-                }
-                if let Some(require_parameters) = routing.require_parameters {
-                    obj["require_parameters"] = serde_json::json!(require_parameters);
-                }
-                provider_obj = Some(obj);
-            }
-        }
-
-        if cache_control_added && self.supports_provider_features {
-            let mut obj = provider_obj.unwrap_or_else(|| serde_json::json!({}));
-            obj["require_parameters"] = serde_json::json!(true);
-            provider_obj = Some(obj);
-        }
-
-        if let Some(obj) = provider_obj {
-            request["provider"] = obj;
-        }
-
-        // Merge user-configured extra request-body fields last so they can
-        // satisfy non-standard backend requirements (e.g. NVIDIA NIM
-        // DeepSeek-V4 `chat_template_kwargs`) and intentionally override any
-        // generated field with the same key (issue #341), except for model
-        // selection on a fixed-model profile.
-        if let Some(extra) = self.extra_body.as_ref()
-            && let Some(request_obj) = request.as_object_mut()
-        {
-            for (key, value) in extra {
-                if fixed_model.is_some() && matches!(key.as_str(), "model" | "models") {
-                    continue;
-                }
-                request_obj.insert(key.clone(), value.clone());
-            }
-        }
-
-        // Encode the body once. The pre-flight guard needs its size, the
-        // transport needs its bytes, and a debug fingerprint may need its
-        // shape — so measuring with a throwaway serialization and then letting
-        // `req.json()` serialize the same tree a second time doubled the
-        // per-request CPU on exactly the long sessions where it hurts most.
-        let request_body = serde_json::to_vec(&request).context("could not encode chat request")?;
-
-        // Pre-flight context guard: never send a request whose estimated
-        // prompt + reserved output exceeds the known server context. Without
-        // this, a 11_934-token prompt against an 8_192-token llama-server
-        // waits through full local inference only to 400 with
-        // `exceed_context_size_error`. Fail fast with actionable diagnostics.
-        {
-            let context_window = self.context_window();
-            let estimated_prompt = estimated_prompt_tokens_from_body(&request, request_body.len());
-            let reserved_output = self.max_tokens.unwrap_or(2048) as usize;
-            if estimated_prompt.saturating_add(reserved_output) > context_window {
-                let (system_tokens, conversation_tokens, tools_tokens) =
-                    super::estimate_chat_request_breakdown(&request);
-                let endpoint =
-                    super::resolve_chat_completions_url(&self.api_base).unwrap_or_else(|| {
-                        format!("{}/chat/completions", self.api_base.trim_end_matches('/'))
-                    });
-                anyhow::bail!(
-                    "OpenAI-compatible request exceeds context\n  endpoint: {}\n  model: {}\n  mode: streaming\n  context_estimate: ~{} prompt tokens + ~{} reserved output = ~{} tokens\n  input_breakdown: system ~{} + conversation ~{} + tools ~{} tokens (rough estimate)\n  context_window: {} tokens\n  timeout: {}s\n{}",
-                    endpoint,
-                    model,
-                    estimated_prompt,
-                    reserved_output,
-                    estimated_prompt.saturating_add(reserved_output),
-                    system_tokens,
-                    conversation_tokens,
-                    tools_tokens,
-                    context_window,
-                    super::effective_stream_idle_timeout(
-                        &self.api_base,
-                        self.reasoning_effort().as_deref(),
-                    )
-                    .as_secs(),
-                    super::local_endpoint_context_hint(&self.api_base),
-                );
-            }
-        }
-
-        // Canonical-input fingerprinting is a debugging aid that is off unless an
-        // operator turns it on. Building its inputs means deep-cloning every
-        // message, the system prompt and the full tool schemas — a copy of the
-        // whole prompt per request — so only pay for it when it will be used.
-        if crate::alphacode_provider_core::fingerprint::fingerprint_enabled() {
-            let message_items = request
-                .get("messages")
-                .and_then(|value| value.as_array())
-                .cloned()
-                .unwrap_or_default();
-            let tools_value = request.get("tools").cloned();
-            let system_value = message_items
-                .first()
-                .filter(|message| {
-                    message.get("role").and_then(|role| role.as_str()) == Some("system")
-                })
-                .cloned();
-            let tool_count = tools_value
-                .as_ref()
-                .and_then(|value| value.as_array())
-                .map(|tools| tools.len())
-                .unwrap_or(0);
-            crate::alphacode_provider_core::fingerprint::log_provider_canonical_input(
-                if self.supports_provider_features {
-                    "openrouter"
-                } else {
-                    "openai-compatible"
-                },
-                &model,
-                "chat_completions",
-                &request,
-                &message_items,
-                system_value.as_ref(),
-                tools_value.as_ref(),
-                Some(tool_count),
-                &[
-                    ("cache_supported", cache_supported.to_string()),
-                    ("cache_control_added", cache_control_added.to_string()),
-                    ("thinking_enabled", format!("{:?}", thinking_enabled)),
-                    (
-                        "provider_features",
-                        self.supports_provider_features.to_string(),
-                    ),
-                ],
-            );
-        }
-
-        // OpenRouter uses HTTPS/SSE transport only
-        crate::alphacode_base::logging::info(&format!(
-            "{} transport: HTTP/SSE; prompt sent as one JSON body ({} bytes); incremental events are response tokens",
-            self.runtime_display_name(),
-            request_body.len(),
-        ));
-
-        let (tx, rx) = mpsc::channel::<Result<StreamEvent>>(100);
-        let client = self.client.clone();
-        let api_base = self.api_base.clone();
-        let auth = self.auth.clone();
-        let send_openrouter_headers = self.send_openrouter_headers;
-        let request_for_retries = request;
-        // Kept alongside the chat body so a Responses-only model (e.g.
-        // AgentRouter's GPT sol/astra models rejecting /chat/completions with
-        // "please use /v1/responses") can be retried on the Responses wire
-        // without reverse-engineering the transformed chat JSON.
-        let responses_fallback = super::openrouter_responses_fallback::ResponsesFallbackContext {
-            messages: effective_messages,
-            system: system.to_string(),
-            tools: tools.to_vec(),
-        };
-        let model_for_stream = model.clone();
-        let provider_pin = Arc::clone(&self.provider_pin);
-        let key_source = self.stream_key_source();
-
-        let cancelled = tx.clone();
-        crate::alphacode_provider_core::request_audit::spawn_stream(cancelled, async move {
-            if tx
-                .send(Ok(StreamEvent::ConnectionType {
-                    connection: "https/sse".to_string(),
-                }))
-                .await
-                .is_err()
-            {
-                return;
-            }
-            let consumer_closed = tx.clone();
-            tokio::select! {
-                biased;
-                _ = consumer_closed.closed() => {},
-                _ = run_stream_with_retries(
-                    client,
-                    api_base,
-                    auth,
-                    send_openrouter_headers,
-                    request_for_retries,
-                    bytes::Bytes::from(request_body),
-                    stream_usage_support,
-                    responses_fallback,
-                    tx,
-                    provider_pin,
-                    model_for_stream,
-                    key_source,
-                ) => {},
-            }
-        });
-
-        let stream = ReceiverStream::new(rx);
-        Ok(Box::pin(stream))
+    async fn complete_segmented(
+        &self,
+        segments: MessageSegments<'_>,
+        tools: &[ToolDefinition],
+        system: &str,
+        _resume_session_id: Option<&str>,
+    ) -> Result<EventStream> {
+        complete_openrouter(self, segments, tools, system).await
     }
 
     fn name(&self) -> &str {

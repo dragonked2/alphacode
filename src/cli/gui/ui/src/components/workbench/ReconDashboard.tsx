@@ -18,7 +18,7 @@ import {
   AlertCircle,
 } from 'lucide-react';
 import { cn, errorMessage } from '../../utils/helpers';
-import { useTranslation } from '../../i18n/useTranslation';
+import { useTranslation, tx } from '../../i18n/useTranslation';
 import { bridge, type DoctorReconTool } from '../../services/bridge';
 
 export type CVSSSeverity = 'Critical' | 'High' | 'Medium' | 'Info';
@@ -152,7 +152,7 @@ export const ReconDashboard = memo(function ReconDashboard({
     } catch (error) {
       if (request !== doctorRequest.current) return;
       setBinaries([]);
-      setDoctorError(errorMessage(error, isAr ? 'حدث خطأ غير متوقع.' : 'An unexpected error occurred.'));
+      setDoctorError(errorMessage(error, tx(isAr, 'settingsModalAnUnexpectedErrorOccurred_5d4dbc')));
     } finally {
       if (request === doctorRequest.current) setLoadingDoctor(false);
     }
@@ -366,25 +366,25 @@ export const ReconDashboard = memo(function ReconDashboard({
         return (
           <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-xs font-bold bg-[var(--ac-sev-critical-bg)] text-[var(--ac-sev-critical)] border border-[var(--ac-sev-critical-border)]">
             <span className="w-1.5 h-1.5 rounded-full bg-[var(--ac-sev-critical)] animate-pulse" />
-            {isAr ? 'حرجة' : 'Critical'} {cvss ? `(${cvss})` : ''}
+            {tx(isAr, 'reconDashboardCritical_d7984d')} {cvss ? `(${cvss})` : ''}
           </span>
         );
       case 'High':
         return (
           <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-xs font-semibold bg-[var(--ac-sev-high-bg)] text-[var(--ac-sev-high)] border border-[var(--ac-sev-high-border)]">
-            {isAr ? 'عالية' : 'High'} {cvss ? `(${cvss})` : ''}
+            {tx(isAr, 'reconDashboardHigh_b93451')} {cvss ? `(${cvss})` : ''}
           </span>
         );
       case 'Medium':
         return (
           <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-xs font-medium bg-[var(--ac-sev-medium-bg)] text-[var(--ac-sev-medium)] border border-[var(--ac-sev-medium-border)]">
-            {isAr ? 'متوسطة' : 'Medium'} {cvss ? `(${cvss})` : ''}
+            {tx(isAr, 'reconDashboardMedium_07a17f')} {cvss ? `(${cvss})` : ''}
           </span>
         );
       case 'Info':
         return (
           <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-xs font-medium bg-[var(--ac-info-bg)] text-[var(--ac-info)] border border-[var(--ac-info-border)]">
-            {isAr ? 'معلومات' : 'Info'}
+            {tx(isAr, 'reconDashboardInfo_76a489')}
           </span>
         );
     }
@@ -409,13 +409,13 @@ export const ReconDashboard = memo(function ReconDashboard({
   const hasAnyResults =
     subdomains.length > 0 || ports.length > 0 || httpProbes.length > 0 || vulnerabilities.length > 0 || rawOutputs.length > 0;
   const runDisabledReason = isScanning
-    ? (isAr ? 'انتظر حتى يكتمل الفحص الحالي.' : 'Wait for the current scan to finish.')
+    ? (tx(isAr, 'reconDashboardWaitForTheCurrentScan_bd5d5d'))
     : connection !== 'connected'
-      ? (isAr ? 'انتظر اتصال المحرك لتشغيل الفحص.' : 'Wait for the engine to connect before running a scan.')
+      ? (tx(isAr, 'reconDashboardWaitForTheEngineTo_755cd0'))
       : selectedBinInfo?.present === false
-        ? (isAr ? `الأداة ${selectedTool} غير متاحة.` : `${selectedTool} is not available.`)
+        ? (tx(isAr, 'reconDashboardV0IsNotAvailable_00bfe1', { v0: selectedTool }))
         : !target.trim()
-          ? (isAr ? 'أدخل هدفًا مصرحًا به لبدء الفحص.' : 'Enter an authorized target to run the scan.')
+          ? (tx(isAr, 'reconDashboardEnterAnAuthorizedTargetTo_7a4ca7'))
           : '';
 
   return (
@@ -434,15 +434,15 @@ export const ReconDashboard = memo(function ReconDashboard({
           </div>
           <div>
             <h2 className="text-base font-bold text-[var(--ac-text)] tracking-tight flex items-center gap-2">
-              <span>{isAr ? 'لوحة الاستطلاع الأمني الحية' : 'Recon tools'}</span>
+              <span>{tx(isAr, 'reconDashboardReconTools_48e992')}</span>
               <span className="text-[10px] font-mono font-semibold uppercase px-2 py-0.5 rounded bg-[var(--ac-control)] text-[var(--ac-text)] border border-[var(--ac-border)]">
                 {connection !== 'connected'
-                  ? (isAr ? 'في انتظار الاتصال' : 'Waiting for connection')
+                  ? (tx(isAr, 'reconDashboardWaitingForConnection_2ce425'))
                   : loadingDoctor
-                  ? (isAr ? 'جارٍ التحقق' : 'Checking tools')
+                  ? (tx(isAr, 'reconDashboardCheckingTools_b46226'))
                   : doctorError || binaries.length === 0
-                    ? (isAr ? 'الحالة غير متاحة' : 'Status unavailable')
-                    : `${installedCount} ${isAr ? 'مثبت' : 'installed'}`}
+                    ? (tx(isAr, 'reconDashboardStatusUnavailable_d54a58'))
+                    : `${installedCount} ${tx(isAr, 'reconDashboardInstalled_01c82e')}`}
               </span>
             </h2>
             {doctorError && <p role="alert" className="text-xs text-[var(--ac-warning)]">{doctorError}</p>}
@@ -461,14 +461,14 @@ export const ReconDashboard = memo(function ReconDashboard({
               setSelectedTool(e.target.value as ReconToolName);
               setScanError(null);
             }}
-            aria-label={isAr ? 'أداة الاستطلاع' : 'Recon tool'}
+            aria-label={tx(isAr, 'reconDashboardReconTool_792488')}
             className="bg-[var(--ac-bg-elevated)] border border-[var(--ac-border)] rounded-lg px-2.5 py-1.5 text-xs font-mono text-ac-gold outline-none focus:border-ac-gold focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]"
           >
             {RECON_TOOLS.map(tool => {
               const info = binaries.find(b => b.binary === tool);
               return (
                 <option key={tool} value={tool}>
-                  {tool}{info ? (info.present ? ' ✓' : (isAr ? ' (غير موجود)' : ' (not found)')) : ''}
+                  {tool}{info ? (info.present ? ' ✓' : (tx(isAr, 'reconDashboardNotFound_cd1e39'))) : ''}
                 </option>
               );
             })}
@@ -483,14 +483,14 @@ export const ReconDashboard = memo(function ReconDashboard({
                 setTarget(e.target.value);
                 setScanError(null);
               }}
-              aria-label={isAr ? 'الهدف المصرح به' : 'Authorized target'}
+              aria-label={tx(isAr, 'reconDashboardAuthorizedTarget_c060ad')}
               dir="ltr"
               spellCheck={false}
               autoCapitalize="off"
               autoCorrect="off"
               aria-invalid={Boolean(scanError)}
               onKeyDown={e => e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229 && handleStartScan()}
-              placeholder={selectedTool === 'subfinder' ? 'example.com' : (isAr ? 'الهدف المصرح به' : 'Authorized target')}
+              placeholder={selectedTool === 'subfinder' ? 'example.com' : (tx(isAr, 'reconDashboardAuthorizedTarget_c060ad'))}
               className="w-full bg-[var(--ac-bg-elevated)] border border-[var(--ac-border)] rounded-lg pl-9 pr-3 py-1.5 text-xs font-mono text-[var(--ac-text)] placeholder:text-[var(--ac-text-dim)] focus:outline-none focus:border-ac-gold focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]"
             />
           </div>
@@ -499,8 +499,8 @@ export const ReconDashboard = memo(function ReconDashboard({
             type="text"
             value={extraArgs}
             onChange={e => setExtraArgs(e.target.value)}
-            aria-label={isAr ? 'وسائط اختيارية' : 'Optional arguments'}
-            placeholder={isAr ? 'وسائط JSON أو نصية' : 'Optional JSON/args...'}
+            aria-label={tx(isAr, 'reconDashboardOptionalArguments_a24074')}
+            placeholder={tx(isAr, 'reconDashboardOptionalJsonArgs_82bedb')}
             className="w-36 bg-[var(--ac-bg-elevated)] border border-[var(--ac-border)] rounded-lg px-2.5 py-1.5 text-xs font-mono text-[var(--ac-text)] placeholder:text-[var(--ac-text-dim)] focus:outline-none focus:border-ac-gold focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]"
           />
 
@@ -519,19 +519,19 @@ export const ReconDashboard = memo(function ReconDashboard({
             {isScanning ? (
               <>
                 <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
-                <span>{isAr ? 'جاري الفحص…' : 'Running…'}</span>
+                <span>{tx(isAr, 'reconDashboardRunning_7e7d87')}</span>
               </>
             ) : (
               <>
                 <Play className="w-3.5 h-3.5 fill-current" />
-                <span>{isAr ? 'تنفيذ الفحص' : 'Run Recon'}</span>
+                <span>{tx(isAr, 'reconDashboardRunRecon_b130fa')}</span>
               </>
             )}
           </button>
           {runDisabledReason && <span id={runDisabledReasonId} className="sr-only">{runDisabledReason}</span>}
           {isScanning && (
             <span role="status" aria-live="polite" className="sr-only">
-              {isAr ? 'جارٍ تنفيذ فحص الاستطلاع.' : 'Recon scan is running.'}
+              {tx(isAr, 'reconDashboardReconScanIsRunning_4f7463')}
             </span>
           )}
 
@@ -539,8 +539,8 @@ export const ReconDashboard = memo(function ReconDashboard({
             type="button"
             onClick={() => void refreshDoctorBinaries()}
             disabled={loadingDoctor || connection !== 'connected'}
-            aria-label={isAr ? 'تحديث حالة الأدوات' : 'Refresh tool availability'}
-            title={isAr ? 'تحديث حالة الأدوات' : 'Refresh tool availability'}
+            aria-label={tx(isAr, 'reconDashboardRefreshToolAvailability_c35cf8')}
+            title={tx(isAr, 'reconDashboardRefreshToolAvailability_c35cf8')}
             className="p-1.5 rounded-lg bg-[var(--ac-bg-elevated)] hover:bg-[var(--ac-control-hover)] text-[var(--ac-text)] border border-[var(--ac-border-subtle)] transition-colors cursor-pointer focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]"
           >
             <RefreshCw className={cn('w-4 h-4', loadingDoctor && 'animate-spin text-ac-gold')} />
@@ -550,8 +550,8 @@ export const ReconDashboard = memo(function ReconDashboard({
             <button
               type="button"
               onClick={handleExport}
-              aria-label={isAr ? 'تصدير JSON' : 'Export JSON report'}
-              title={isAr ? 'تصدير JSON' : 'Export JSON report'}
+              aria-label={tx(isAr, 'reconDashboardExportJsonReport_4a84f4')}
+              title={tx(isAr, 'reconDashboardExportJsonReport_4a84f4')}
               className="p-1.5 rounded-lg bg-[var(--ac-bg-elevated)] hover:bg-[var(--ac-control-hover)] text-[var(--ac-text)] border border-[var(--ac-border-subtle)] transition-colors cursor-pointer focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]"
             >
               <Download className="w-4 h-4" />
@@ -559,7 +559,7 @@ export const ReconDashboard = memo(function ReconDashboard({
           )}
           {exportStarted && (
             <span role="status" aria-live="polite" className="sr-only">
-              {isAr ? 'بدأ تنزيل تقرير الاستطلاع بصيغة JSON.' : 'Recon JSON report download started.'}
+              {tx(isAr, 'reconDashboardReconJsonReportDownloadStarted_34b5ec')}
             </span>
           )}
         </div>
@@ -568,7 +568,7 @@ export const ReconDashboard = memo(function ReconDashboard({
       {/* Installed Recon Binaries Strip */}
       <div className="px-4 py-2.5 bg-[var(--ac-bg-surface)] border-b border-[var(--ac-border)] flex flex-wrap items-center gap-2 shrink-0">
         <span className="text-[11px] font-semibold text-[var(--ac-text-muted)] mr-1">
-          {isAr ? 'الأدوات المحلية:' : 'Recon Binaries:'}
+          {tx(isAr, 'reconDashboardReconBinaries_8afec3')}
         </span>
         {binaries.map(bin => (
           <button
@@ -621,8 +621,8 @@ export const ReconDashboard = memo(function ReconDashboard({
           <button
             type="button"
             onClick={() => setScanError(null)}
-            aria-label={isAr ? 'إغلاق خطأ الفحص' : 'Dismiss scan error'}
-            title={isAr ? 'إغلاق الخطأ' : 'Dismiss error'}
+            aria-label={tx(isAr, 'reconDashboardDismissScanError_075f36')}
+            title={tx(isAr, 'reconDashboardDismissError_8ac245')}
             className="ms-auto grid size-11 shrink-0 place-items-center rounded-md hover:bg-[var(--ac-control-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]"
           >
             <XCircle className="w-4 h-4" aria-hidden="true" />
@@ -641,7 +641,7 @@ export const ReconDashboard = memo(function ReconDashboard({
         >
           <div className="flex items-center justify-between text-[var(--ac-text-muted)] text-xs mb-1">
             <span className="flex items-center gap-1">
-              <Globe className="w-3.5 h-3.5 text-[var(--ac-info)]" /> {isAr ? 'النطاقات الفرعية' : 'Subdomains'}
+              <Globe className="w-3.5 h-3.5 text-[var(--ac-info)]" /> {tx(isAr, 'reconDashboardSubdomains_1177fb')}
             </span>
             <span className="text-[10px] font-mono text-[var(--ac-text-dim)]">subfinder/dnsx</span>
           </div>
@@ -657,7 +657,7 @@ export const ReconDashboard = memo(function ReconDashboard({
         >
           <div className="flex items-center justify-between text-[var(--ac-text-muted)] text-xs mb-1">
             <span className="flex items-center gap-1">
-              <Radio className="w-3.5 h-3.5 text-[var(--ac-warning)]" /> {isAr ? 'المنافذ المفتوحة' : 'Open Ports'}
+              <Radio className="w-3.5 h-3.5 text-[var(--ac-warning)]" /> {tx(isAr, 'reconDashboardOpenPorts_c4ffbe')}
             </span>
             <span className="text-[10px] font-mono text-[var(--ac-text-dim)]">scan</span>
           </div>
@@ -673,7 +673,7 @@ export const ReconDashboard = memo(function ReconDashboard({
         >
           <div className="flex items-center justify-between text-[var(--ac-text-muted)] text-xs mb-1">
             <span className="flex items-center gap-1">
-              <Server className="w-3.5 h-3.5 text-[var(--ac-success)]" /> {isAr ? 'نقاط HTTP' : 'HTTP Endpoints'}
+              <Server className="w-3.5 h-3.5 text-[var(--ac-success)]" /> {tx(isAr, 'reconDashboardHttpEndpoints_dbb26e')}
             </span>
             <span className="text-[10px] font-mono text-[var(--ac-text-dim)]">httpx/katana</span>
           </div>
@@ -688,9 +688,9 @@ export const ReconDashboard = memo(function ReconDashboard({
         >
           <div className="flex items-center justify-between text-[var(--ac-text-muted)] text-xs mb-1">
             <span className="flex items-center gap-1">
-              <AlertOctagon className="w-3.5 h-3.5 text-[var(--ac-danger)]" /> {isAr ? 'النتائج الأمنية' : 'Findings'}
+              <AlertOctagon className="w-3.5 h-3.5 text-[var(--ac-danger)]" /> {tx(isAr, 'reconDashboardFindings_a991e5')}
             </span>
-            <span className="text-[10px] font-mono text-[var(--ac-text-dim)]">{isAr ? 'مباشر' : 'Live'}</span>
+            <span className="text-[10px] font-mono text-[var(--ac-text-dim)]">{tx(isAr, 'liveChats')}</span>
           </div>
           <button
             type="button"
@@ -702,18 +702,18 @@ export const ReconDashboard = memo(function ReconDashboard({
               <span>{counts.total}</span>
               {counts.critical > 0 && (
                 <span className="text-xs font-normal text-[var(--ac-danger)]">
-                  ({counts.critical} {isAr ? 'حرجة' : 'Critical'})
+                  ({counts.critical} {tx(isAr, 'reconDashboardCritical_d7984d')})
                 </span>
               )}
             </div>
           </button>
           <div className="mt-2 flex flex-wrap items-center gap-1.5">
             {([
-              ['serious', 'serious', counts.critical + counts.high, isAr ? 'حرجة + عالية' : 'Critical + High', 'var(--ac-sev-critical)'],
-              ['critical', 'critical', counts.critical, isAr ? 'حرجة' : 'Critical', 'var(--ac-sev-critical)'],
-              ['high', 'high', counts.high, isAr ? 'عالية' : 'High', 'var(--ac-sev-high)'],
-              ['medium', 'medium', counts.medium, isAr ? 'متوسطة' : 'Medium', 'var(--ac-sev-medium)'],
-              ['info', 'info', counts.info, isAr ? 'معلوماتي' : 'Info', 'var(--ac-info)'],
+              ['serious', 'serious', counts.critical + counts.high, tx(isAr, 'reconDashboardCriticalHigh_300fa8'), 'var(--ac-sev-critical)'],
+              ['critical', 'critical', counts.critical, tx(isAr, 'reconDashboardCritical_d7984d'), 'var(--ac-sev-critical)'],
+              ['high', 'high', counts.high, tx(isAr, 'reconDashboardHigh_b93451'), 'var(--ac-sev-high)'],
+              ['medium', 'medium', counts.medium, tx(isAr, 'reconDashboardMedium_07a17f'), 'var(--ac-sev-medium)'],
+              ['info', 'info', counts.info, tx(isAr, 'reconDashboardInfo_28ebf2'), 'var(--ac-info)'],
             ] as const)
               .filter(([, , n]) => n > 0)
               .map(([filter, key, n, label, color]) => (
@@ -731,7 +731,7 @@ export const ReconDashboard = memo(function ReconDashboard({
                     background: 'var(--ac-control)',
                     color,
                   }}
-                  title={isAr ? `تصفية حسب ${label}` : `Filter by ${label}`}
+                  title={tx(isAr, 'reconDashboardFilterByV0_4b98b3', { v0: label })}
                 >
                   {label} {n}
                 </button>
@@ -746,7 +746,7 @@ export const ReconDashboard = memo(function ReconDashboard({
           className="flex items-center gap-1 overflow-x-auto"
           role="tablist"
           aria-orientation="horizontal"
-          aria-label={isAr ? 'فئات نتائج الاستطلاع' : 'Recon result categories'}
+          aria-label={tx(isAr, 'reconDashboardReconResultCategories_6eb861')}
           onKeyDown={event => {
             if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
             const tabs = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
@@ -777,7 +777,7 @@ export const ReconDashboard = memo(function ReconDashboard({
             )}
           >
             <Terminal className="w-3.5 h-3.5 text-ac-gold" />
-            <span>{isAr ? 'المخرجات' : 'Output'} ({rawOutputs.length})</span>
+            <span>{tx(isAr, 'outputViewOutput_9e6dc7')} ({rawOutputs.length})</span>
           </button>
 
           <button
@@ -794,7 +794,7 @@ export const ReconDashboard = memo(function ReconDashboard({
             )}
           >
             <Globe className="w-3.5 h-3.5 text-[var(--ac-info)]" />
-            <span>{isAr ? `النطاقات الفرعية (${subdomains.length})` : `Subdomains (${subdomains.length})`}</span>
+            <span>{tx(isAr, 'reconDashboardSubdomainsV0_191aa5', { v0: subdomains.length })}</span>
           </button>
 
           <button
@@ -811,7 +811,7 @@ export const ReconDashboard = memo(function ReconDashboard({
             )}
           >
             <Server className="w-3.5 h-3.5 text-[var(--ac-success)]" />
-            <span>{isAr ? `فحوصات HTTP (${httpProbes.length})` : `HTTP Probes (${httpProbes.length})`}</span>
+            <span>{tx(isAr, 'reconDashboardHttpProbesV0_6fc177', { v0: httpProbes.length })}</span>
           </button>
 
           <button
@@ -828,7 +828,7 @@ export const ReconDashboard = memo(function ReconDashboard({
             )}
           >
             <Radio className="w-3.5 h-3.5 text-[var(--ac-warning)]" />
-            <span>{isAr ? `المنافذ (${ports.length})` : `Ports (${ports.length})`}</span>
+            <span>{tx(isAr, 'reconDashboardPortsV0_17665f', { v0: ports.length })}</span>
           </button>
 
           <button
@@ -845,7 +845,7 @@ export const ReconDashboard = memo(function ReconDashboard({
             )}
           >
             <AlertOctagon className="w-3.5 h-3.5 text-[var(--ac-danger)]" />
-            <span>{isAr ? `الثغرات (${counts.total})` : `Findings (${counts.total})`}</span>
+            <span>{tx(isAr, 'reconDashboardFindingsV0_1d5559', { v0: counts.total })}</span>
           </button>
         </div>
 
@@ -858,24 +858,24 @@ export const ReconDashboard = memo(function ReconDashboard({
                 type="text"
                 value={searchQuery}
                 onChange={e => setSearchQuery(e.target.value)}
-                aria-label={isAr ? 'البحث في النتائج' : 'Search findings'}
-                placeholder={isAr ? 'البحث في النتائج…' : 'Search findings…'}
+                aria-label={tx(isAr, 'reconDashboardSearchFindings_04b51e')}
+                placeholder={tx(isAr, 'reconDashboardSearchFindings_407dd6')}
                 className="bg-[var(--ac-bg-elevated)] border border-[var(--ac-border)] rounded-lg ps-8 pe-3 py-1 text-xs text-[var(--ac-text)] placeholder:text-[var(--ac-text-dim)] focus:outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]"
               />
             </div>
             <select
               value={severityFilter}
-              aria-label={isAr ? 'خطورة النتيجة' : 'Finding severity'}
+              aria-label={tx(isAr, 'reconDashboardFindingSeverity_e632ab')}
               onChange={e => setSeverityFilter(e.target.value as SeverityFilter)}
               className="bg-[var(--ac-bg-elevated)] border border-[var(--ac-border)] rounded-lg px-2.5 py-1 text-xs text-[var(--ac-text)] focus:outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]"
             >
-              <option value="all">{isAr ? 'كل درجات الخطورة' : 'All Severities'}</option>
-              <option value="serious">{isAr ? 'الحرجة والعالية فقط' : 'Serious only (Critical + High)'}</option>
-              <option value="reportable">{isAr ? 'القابلة للإبلاغ (حرجة إلى متوسطة)' : 'Reportable (Critical → Medium)'}</option>
-              <option value="critical">{isAr ? 'حرجة' : 'Critical'}</option>
-              <option value="high">{isAr ? 'عالية' : 'High'}</option>
-              <option value="medium">{isAr ? 'متوسطة' : 'Medium'}</option>
-              <option value="info">{isAr ? 'معلومات' : 'Info'}</option>
+              <option value="all">{tx(isAr, 'reconDashboardAllSeverities_c2f904')}</option>
+              <option value="serious">{tx(isAr, 'reconDashboardSeriousOnlyCriticalHigh_e51eb2')}</option>
+              <option value="reportable">{tx(isAr, 'reconDashboardReportableCriticalMedium_0f3816')}</option>
+              <option value="critical">{tx(isAr, 'reconDashboardCritical_d7984d')}</option>
+              <option value="high">{tx(isAr, 'reconDashboardHigh_b93451')}</option>
+              <option value="medium">{tx(isAr, 'reconDashboardMedium_07a17f')}</option>
+              <option value="info">{tx(isAr, 'reconDashboardInfo_76a489')}</option>
             </select>
           </div>
         )}
@@ -889,7 +889,7 @@ export const ReconDashboard = memo(function ReconDashboard({
               <Shield className="w-7 h-7 text-ac-gold" />
             </div>
             <h3 className="text-sm font-bold text-[var(--ac-text)] mb-1">
-              {isAr ? 'لا توجد نتائج استطلاع بعد' : 'No Reconnaissance Results Yet'}
+              {tx(isAr, 'reconDashboardNoReconnaissanceResultsYet_3d71aa')}
             </h3>
             <p className="text-xs text-[var(--ac-text-muted)] max-w-md leading-relaxed">
               {isAr
@@ -920,22 +920,22 @@ export const ReconDashboard = memo(function ReconDashboard({
                           const excerpt = run.output.slice(0, 12000);
                           const body = excerpt.length < run.output.length
                             ? `${excerpt}
-[${isAr ? 'تم اقتطاع المخرجات' : 'Output truncated'}]`
+[${tx(isAr, 'reconDashboardOutputTruncated_e61680')}]`
                             : excerpt;
-                          const heading = isAr ? 'مخرجات الاستطلاع' : 'Recon output';
+                          const heading = tx(isAr, 'reconDashboardReconOutput_5835dc');
                           onAddToChat(`${heading} (${run.tool}, ${run.target})
 
 ${body}`);
                         }}
                       >
                         <MessageSquarePlus size={14} aria-hidden="true" />
-                        {isAr ? 'إضافة إلى مسودة الدردشة' : 'Add to chat draft'}
+                        {tx(isAr, 'reconDashboardAddToChatDraft_c1f7e5')}
                       </button>
                     )}
                   </div>
                 </div>
                 <pre className="p-3 text-xs font-mono text-[var(--ac-text)] whitespace-pre-wrap overflow-x-auto max-h-72">
-                  {run.output || (isAr ? '(مخرجات فارغة)' : '(empty output)')}
+                  {run.output || (tx(isAr, 'reconDashboardEmptyOutput_dea12b'))}
                 </pre>
               </div>
             ))}
@@ -945,8 +945,8 @@ ${body}`);
             {filteredVulns.length === 0 ? (
               <div className="flex flex-col items-center gap-3 py-12 text-center text-xs text-[var(--ac-text-dim)]">
                 <p role="status">{counts.total === 0
-                  ? (isAr ? 'لم تُجمع نتائج أمنية بعد.' : 'No security findings have been collected yet.')
-                  : (isAr ? 'لا توجد نتائج مطابقة للفلاتر الحالية.' : 'No findings match the current filters.')}</p>
+                  ? (tx(isAr, 'reconDashboardNoSecurityFindingsHaveBeen_93580c'))
+                  : (tx(isAr, 'reconDashboardNoFindingsMatchTheCurrent_c0eee8'))}</p>
                 {counts.total > 0 && (searchQuery.trim() || severityFilter !== 'all') && (
                   <button type="button" className="min-h-11 rounded-lg border border-[var(--ac-border)] px-3 font-medium text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]"
                     onClick={() => {
@@ -954,7 +954,7 @@ ${body}`);
                       setSeverityFilter('all');
                       findingsSearchRef.current?.focus({ preventScroll: true });
                     }}>
-                    {isAr ? 'مسح الفلاتر' : 'Clear filters'}
+                    {tx(isAr, 'sidebarClearFilters_552f5c')}
                   </button>
                 )}
               </div>
@@ -967,7 +967,7 @@ ${body}`);
                       <h4 className="text-sm font-semibold text-[var(--ac-text)]">{v.title}</h4>
                     </div>
                     <div className="flex items-center gap-2 text-xs font-mono text-[var(--ac-text-muted)]">
-                      <span className="px-2 py-0.5 rounded bg-[var(--ac-control)] border border-[var(--ac-border-subtle)]">{isAr ? 'الأداة' : 'Tool'}: {v.tool}</span>
+                      <span className="px-2 py-0.5 rounded bg-[var(--ac-control)] border border-[var(--ac-border-subtle)]">{tx(isAr, 'reconDashboardTool_3ecdbf')}: {v.tool}</span>
                       {v.cve && (
                         <span className="px-2 py-0.5 rounded bg-[var(--ac-danger-bg)] text-[var(--ac-danger)] border border-[var(--ac-danger-border)] font-bold">
                           {v.cve}
@@ -987,15 +987,15 @@ ${body}`);
         ) : activeTab === 'subdomains' ? (
           <div className="overflow-x-auto">
             {subdomains.length === 0 ? (
-              <div className="text-center py-12 text-[var(--ac-text-dim)] text-xs">{isAr ? 'لم يتم جمع نطاقات فرعية بعد.' : 'No subdomains collected yet.'}</div>
+              <div className="text-center py-12 text-[var(--ac-text-dim)] text-xs">{tx(isAr, 'reconDashboardNoSubdomainsCollectedYet_73862e')}</div>
             ) : (
               <table className="w-full text-start text-xs font-mono border-collapse">
                 <thead>
                   <tr className="border-b border-[var(--ac-border)] text-[var(--ac-text-muted)] select-none">
-                    <th className="py-2.5 px-3">{isAr ? 'النطاق الفرعي' : 'Subdomain'}</th>
-                    <th className="py-2.5 px-3">{isAr ? 'عنوان IP' : 'IP Address'}</th>
-                    <th className="py-2.5 px-3">{isAr ? 'الحالة' : 'Status'}</th>
-                    <th className="py-2.5 px-3">{isAr ? 'أداة الفحص' : 'Source Tool'}</th>
+                    <th className="py-2.5 px-3">{tx(isAr, 'reconDashboardSubdomain_da4df6')}</th>
+                    <th className="py-2.5 px-3">{tx(isAr, 'reconDashboardIpAddress_c738b7')}</th>
+                    <th className="py-2.5 px-3">{tx(isAr, 'toolCardStatus_62c262')}</th>
+                    <th className="py-2.5 px-3">{tx(isAr, 'reconDashboardSourceTool_22f439')}</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[var(--ac-border-subtle)]">
@@ -1014,15 +1014,15 @@ ${body}`);
         ) : activeTab === 'ports' ? (
           <div className="overflow-x-auto">
             {ports.length === 0 ? (
-              <div className="text-center py-12 text-[var(--ac-text-dim)] text-xs">{isAr ? 'لم يتم تسجيل منافذ مفتوحة بعد.' : 'No open ports recorded yet.'}</div>
+              <div className="text-center py-12 text-[var(--ac-text-dim)] text-xs">{tx(isAr, 'reconDashboardNoOpenPortsRecordedYet_b71383')}</div>
             ) : (
               <table className="w-full text-start text-xs font-mono border-collapse">
                 <thead>
                   <tr className="border-b border-[var(--ac-border)] text-[var(--ac-text-muted)] select-none">
-                    <th className="py-2.5 px-3">{isAr ? 'المنفذ' : 'Port'}</th>
-                    <th className="py-2.5 px-3">{isAr ? 'البروتوكول' : 'Protocol'}</th>
-                    <th className="py-2.5 px-3">{isAr ? 'الخدمة' : 'Service'}</th>
-                    <th className="py-2.5 px-3">{isAr ? 'التعريف' : 'Banner'}</th>
+                    <th className="py-2.5 px-3">{tx(isAr, 'reconDashboardPort_8d53ff')}</th>
+                    <th className="py-2.5 px-3">{tx(isAr, 'reconDashboardProtocol_4c62fc')}</th>
+                    <th className="py-2.5 px-3">{tx(isAr, 'reconDashboardService_fe05df')}</th>
+                    <th className="py-2.5 px-3">{tx(isAr, 'reconDashboardBanner_a68b35')}</th>
                     <th className="py-2.5 px-3">TLS</th>
                   </tr>
                 </thead>
@@ -1039,7 +1039,7 @@ ${body}`);
                             <Lock className="w-3 h-3" /> TLS
                           </span>
                         ) : (
-                          <span className="text-[11px] text-[var(--ac-text-dim)]">{isAr ? 'غير مشفر' : 'Plain'}</span>
+                          <span className="text-[11px] text-[var(--ac-text-dim)]">{tx(isAr, 'reconDashboardPlain_12c9c1')}</span>
                         )}
                       </td>
                     </tr>
@@ -1051,7 +1051,7 @@ ${body}`);
         ) : (
           <div className="space-y-2">
             {httpProbes.length === 0 ? (
-              <div className="text-center py-12 text-[var(--ac-text-dim)] text-xs">{isAr ? 'لم يتم فحص نقاط HTTP بعد.' : 'No HTTP endpoints probed yet.'}</div>
+              <div className="text-center py-12 text-[var(--ac-text-dim)] text-xs">{tx(isAr, 'reconDashboardNoHttpEndpointsProbedYet_5a273b')}</div>
             ) : (
               httpProbes.map((probe, idx) => (
                 <div

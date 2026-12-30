@@ -35,7 +35,7 @@ import { getToolById } from '../../data/toolsRegistry';
 import { OUTPUT_PAGE_SIZE } from '../../utils/outputPage';
 import { OutputView } from './OutputView';
 import { ToolIcon } from './ToolIcon';
-import { useTranslation } from '../../i18n/useTranslation';
+import { useTranslation, tx } from '../../i18n/useTranslation';
 import { cn, copyTextToClipboard } from '../../utils/helpers';
 import { batchResult, batchRowLabel, todoListView, editView, fileLabel, codeAction, toolSummary, toolFailure, savedItemPaths, type TodoItem } from '../../utils/toolView';
 
@@ -169,12 +169,12 @@ export const ToolCard = React.memo(function ToolCard({
           onClick={() => setIsExpanded(prev => !prev)}
           aria-expanded={isExpanded}
           aria-controls={isExpanded ? bodyId : undefined}
-          aria-label={`${isExpanded ? (isAr ? 'طي مخرجات الأداة' : 'Collapse tool output') : (isAr ? 'توسيع مخرجات الأداة' : 'Expand tool output')}: ${toolCall.name}`}
+          aria-label={`${isExpanded ? (tx(isAr, 'toolCardCollapseToolOutput_5f7cd7')) : (tx(isAr, 'toolCardExpandToolOutput_25346d'))}: ${toolCall.name}`}
         >
           {isExpanded ? <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" /> : <ChevronRight className="w-3.5 h-3.5 rtl:rotate-180" aria-hidden="true" />}
           {batch?.failed ? (
             <span className="shrink-0 font-medium tabular-nums text-[var(--ac-danger)]">
-              {batch.failed} {isAr ? '\u0641\u0634\u0644' : 'failed'} / {batch.rows.length}
+              {batch.failed} {tx(isAr, 'toolCallsCardFailed_81bf17')} / {batch.rows.length}
             </span>
           ) : <StatusBadge status={toolCall.status} isAr={isAr} />}
           <ToolIcon name={toolMeta?.iconName || 'Wrench'} className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--ac-text-dim)' }} />
@@ -209,8 +209,8 @@ export const ToolCard = React.memo(function ToolCard({
           }}
           className={cn('ac-tool-copy shrink-0 rounded transition-opacity hover:bg-[var(--ac-control-hover)] focus-visible:opacity-100 group-hover/tool:opacity-100', toolCall.status === 'error' ? 'opacity-100' : 'opacity-0')}
           style={{ color: copied ? 'var(--ac-success)' : 'var(--ac-text-dim)' }}
-          title={copied ? (isAr ? 'تم النسخ' : 'Copied') : (isAr ? 'نسخ مخرجات الأداة' : 'Copy tool output')}
-          aria-label={copied ? (isAr ? 'تم النسخ' : 'Copied') : (isAr ? 'نسخ مخرجات الأداة' : 'Copy tool output')}
+          title={copied ? (tx(isAr, 'errorCopied')) : (tx(isAr, 'toolCardCopyToolOutput_157882'))}
+          aria-label={copied ? (tx(isAr, 'errorCopied')) : (tx(isAr, 'toolCardCopyToolOutput_157882'))}
         >
           {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
         </button>
@@ -219,18 +219,18 @@ export const ToolCard = React.memo(function ToolCard({
       {toolCall.status === 'error' && failure.reason && (
         <div className="space-y-1 px-3 pb-3 pt-1 text-xs leading-relaxed" dir="auto">
           <p className="break-words whitespace-pre-wrap text-[var(--ac-danger)]">{failure.reason}</p>
-          {failure.hint && <p className="break-words whitespace-pre-wrap text-[var(--ac-text-muted)]"><strong>{isAr ? 'الخطوة التالية: ' : 'Next: '}</strong>{failure.hint}</p>}
+          {failure.hint && <p className="break-words whitespace-pre-wrap text-[var(--ac-text-muted)]"><strong>{tx(isAr, 'toolCardNext_7e3438')}</strong>{failure.hint}</p>}
         </div>
       )}
 
       {savedPaths.length > 0 && (
-        <div className="ac-saved-items" aria-label={isAr ? 'العناصر المحفوظة' : 'Saved items'}>
+        <div className="ac-saved-items" aria-label={tx(isAr, 'toolCardSavedItems_13530c')}>
           {savedPaths.map(path => (
             <div key={path} className="ac-saved-item">
               <FilePlus2 size={14} aria-hidden="true" />
               <code dir="ltr">{path}</code>
               <button type="button" className="ac-mbtn ac-mbtn--icon"
-                aria-label={`${isAr ? 'نسخ المسار' : 'Copy saved path'}: ${path}`}
+                aria-label={`${tx(isAr, 'toolCardCopySavedPath_2bff00')}: ${path}`}
                 onClick={() => { void copySavedPath(path); }}>
                 {copiedPath === path ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
               </button>
@@ -242,7 +242,7 @@ export const ToolCard = React.memo(function ToolCard({
       {/* Expanded Body with Specialized Renderer */}
       {copyFailed && (
         <p role="status" className="px-3 py-2 text-[var(--ac-danger)]">
-          {isAr ? 'تعذر النسخ. حدد النص وانسخه يدويًا.' : 'Could not copy. Select the text and copy it manually.'}
+          {tx(isAr, 'toolCardCouldNotCopySelectThe_07c870')}
         </p>
       )}
       {isExpanded && (
@@ -330,8 +330,8 @@ function BashRenderer({ toolCall, isAr }: { toolCall: ToolCall; isAr: boolean })
         {result ? <OutputView text={result} isAr={isAr} tail={status === 'error'} /> : (
           <p className="text-[var(--ac-text-muted)]">
             {status === 'running' || status === 'pending'
-              ? (isAr ? 'بانتظار المخرجات' : 'Waiting for output')
-              : (isAr ? 'لا توجد مخرجات' : 'No output returned')}
+              ? (tx(isAr, 'toolCardWaitingForOutput_4014f2'))
+              : (tx(isAr, 'toolCardNoOutputReturned_c7ece0'))}
           </p>
         )}
       </div>
@@ -373,10 +373,10 @@ function CodeRenderer({
 
   const ActionIcon = action === 'read' ? Eye : action === 'write' ? FilePlus2 : action === 'edit' ? Pencil : FileCode;
   const actionLabel =
-    action === 'read' ? (isAr ? 'قراءة' : 'Read')
-    : action === 'write' ? (isAr ? 'كتابة' : 'Write')
-    : action === 'edit' ? (isAr ? 'تعديل' : 'Edit')
-    : (isAr ? 'تصحيح' : 'Patch');
+    action === 'read' ? (tx(isAr, 'toolCardRead_f8c9d7'))
+    : action === 'write' ? (tx(isAr, 'toolCardWrite_380898'))
+    : action === 'edit' ? (tx(isAr, 'toolCardEdit_c9b155'))
+    : (tx(isAr, 'toolCardPatch_fb401e'));
 
   return (
     <div className="rounded-lg overflow-hidden border" style={{ borderColor: 'var(--ac-border)' }}>
@@ -406,7 +406,7 @@ function CodeRenderer({
             style={{ color: copied ? 'var(--ac-success)' : 'var(--ac-text-muted)' }}
           >
             {copied ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
-            <span>{copied ? (isAr ? 'تم النسخ' : 'Copied') : (isAr ? 'نسخ' : 'Copy')}</span>
+            <span>{copied ? (tx(isAr, 'errorCopied')) : (tx(isAr, 'copyCode'))}</span>
           </button>
         </div>
       </div>
@@ -417,14 +417,14 @@ function CodeRenderer({
           <>
             {byteOffset != null && (
               <div className="px-3 text-xs text-[var(--ac-text-muted)]">
-                {isAr ? 'بداية البايت' : 'Starting byte'} {String(byteOffset)}
+                {tx(isAr, 'toolCardStartingByte_6c49c0')} {String(byteOffset)}
               </div>
             )}
             <OutputView text={content} isAr={isAr} source />
           </>
         ) : rowCount === 0 ? (
           <p className="px-3 py-1 font-sans" style={{ color: 'var(--ac-text-dim)' }}>
-            {action === 'write' ? (isAr ? 'ملف فارغ' : 'Empty file') : (isAr ? 'لا توجد مخرجات' : 'No output')}
+            {action === 'write' ? (tx(isAr, 'toolCardEmptyFile_46c0f2')) : (tx(isAr, 'toolCardNoOutput_027308'))}
           </p>
         ) : diff ? (
           diff.rows.slice(0, visible(diff.rows.length)).map((row, idx) =>
@@ -478,8 +478,8 @@ function CodeRenderer({
         >
           {expanded ? <ChevronDown className="w-3 h-3 rotate-180" aria-hidden="true" /> : <ChevronDown className="w-3 h-3" aria-hidden="true" />}
           {expanded
-            ? (isAr ? 'عرض أقل' : 'Show less')
-            : (isAr ? `عرض كل ${rowCount} سطرًا` : `Show all ${rowCount} lines`)}
+            ? (tx(isAr, 'toolCardShowLess_382d0c'))
+            : (tx(isAr, 'toolCardShowAllV0Lines_b4fc42', { v0: rowCount }))}
         </button>
       )}
     </div>
@@ -503,7 +503,7 @@ function GrepListRenderer({ toolCall, isAr }: { toolCall: ToolCall; isAr: boolea
     <div className="space-y-2">
       <div className="flex items-center justify-between text-[11px]" style={{ color: 'var(--ac-text-dim)' }}>
         <span>
-          {isAr ? 'نتائج المطابقة:' : 'Found Matches:'} <strong>{lines.length}</strong>
+          {tx(isAr, 'toolCardFoundMatches_e51d22')} <strong>{lines.length}</strong>
         </span>
         {Boolean(toolCall.args.query) && (
           <span className="font-mono text-[var(--ac-warning)]">
@@ -520,7 +520,7 @@ function GrepListRenderer({ toolCall, isAr }: { toolCall: ToolCall; isAr: boolea
         }}
       >
         {lines.length === 0 ? (
-          <div className="p-4 text-center text-[var(--ac-text-dim)] italic">{isAr ? 'لا توجد نتائج' : 'No items found'}</div>
+          <div className="p-4 text-center text-[var(--ac-text-dim)] italic">{tx(isAr, 'toolCardNoItemsFound_b3bbbe')}</div>
         ) : (
           lines.map((item, idx) => {
             // Check if item is formatted like `file:line:content`
@@ -577,7 +577,7 @@ function ReconRenderer({ toolCall, isAr }: { toolCall: ToolCall; isAr: boolean }
         <div className="flex items-center gap-1.5">
           <Wifi className="w-3.5 h-3.5 text-[var(--ac-success)]" />
           <span className="font-semibold" style={{ color: 'var(--ac-text)' }}>
-            {isAr ? 'الأهداف المستكشفة' : 'Reconnaissance Targets'} ({lines.length})
+            {tx(isAr, 'toolCardReconnaissanceTargets_bf4fcb')} ({lines.length})
           </span>
         </div>
       </div>
@@ -596,8 +596,8 @@ function ReconRenderer({ toolCall, isAr }: { toolCall: ToolCall; isAr: boolean }
               style={{ background: 'var(--ac-control)', borderColor: 'var(--ac-border)' }}
             >
               <th className="p-2.5">#</th>
-              <th className="p-2.5">{isAr ? 'الهدف / النطاق' : 'Target Host / Endpoint'}</th>
-              <th className="p-2.5">{isAr ? 'الحالة' : 'Status'}</th>
+              <th className="p-2.5">{tx(isAr, 'toolCardTargetHostEndpoint_7a3bca')}</th>
+              <th className="p-2.5">{tx(isAr, 'toolCardStatus_62c262')}</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-[var(--ac-border-subtle)] font-mono">
@@ -714,15 +714,15 @@ function TaskChecklistRenderer({ toolCall, isAr }: { toolCall: ToolCall; isAr: b
   );
   const { items, done, total } = view;
   const statusWord = (s: TodoItem['status']) =>
-    s === 'completed' ? (isAr ? 'مكتملة' : 'completed')
-    : s === 'in_progress' ? (isAr ? 'قيد التنفيذ' : 'in progress')
-    : s === 'cancelled' ? (isAr ? 'ملغاة' : 'cancelled')
-    : (isAr ? 'معلّقة' : 'pending');
+    s === 'completed' ? (tx(isAr, 'toolCardCompleted_a364b5'))
+    : s === 'in_progress' ? (tx(isAr, 'toolCardInProgress_39c29f'))
+    : s === 'cancelled' ? (tx(isAr, 'toolCardCancelled_22ba9b'))
+    : (tx(isAr, 'toolCardPending_4f9137'));
 
   if (items.length === 0) {
     return (
       <p style={{ color: 'var(--ac-text-dim)' }}>
-        {isAr ? 'لا توجد مهام بعد.' : 'No tasks yet.'}
+        {tx(isAr, 'noTodos')}
       </p>
     );
   }
@@ -739,7 +739,7 @@ function TaskChecklistRenderer({ toolCall, isAr }: { toolCall: ToolCall; isAr: b
           aria-valuemin={0}
           aria-valuemax={total}
           aria-valuenow={done}
-          aria-label={isAr ? 'تقدم المهام' : 'Task progress'}
+          aria-label={tx(isAr, 'toolCardTaskProgress_202f58')}
         >
           <div className="h-full rounded-full" style={{ width: total ? `${(done / total) * 100}%` : '0%', background: 'var(--ac-success)', transition: 'width 240ms ease' }} />
         </div>
@@ -800,8 +800,8 @@ function TaskChecklistRenderer({ toolCall, isAr }: { toolCall: ToolCall; isAr: b
           onClick={() => setShowAll(value => !value)}
         >
           {showAll
-            ? (isAr ? 'عرض أول 100 مهمة' : 'Show first 100 tasks')
-            : (isAr ? `عرض كل المهام (${total})` : `Show all tasks (${total})`)}
+            ? (tx(isAr, 'toolCardShowFirst100Tasks_a07ba6'))
+            : (tx(isAr, 'toolCardShowAllTasksV0_2fe462', { v0: total }))}
         </button>
       )}
     </div>
@@ -865,14 +865,14 @@ function BatchOutput({ batch, toolCall, isAr }: { batch: BatchData; toolCall: To
   return (
     <div className="space-y-2">
       <div className="ac-output-actions">
-        <span>{batch.succeeded} {isAr ? '\u0646\u062c\u062d' : 'succeeded'}</span>
+        <span>{batch.succeeded} {tx(isAr, 'toolCardSucceeded_d55773')}</span>
         {batch.failed > 0 && !raw && (
           <button type="button" aria-pressed={failedOnly} onClick={() => setFailedOnly(value => !value)}>
-            {isAr ? '\u0627\u0644\u0623\u062e\u0637\u0627\u0621 \u0641\u0642\u0637' : 'Failures only'} ({batch.failed})
+            {tx(isAr, 'toolCardFailuresOnly_9ef366')} ({batch.failed})
           </button>
         )}
         <button type="button" aria-pressed={raw} onClick={() => setRaw(value => !value)}>
-          {isAr ? '\u0627\u0644\u0646\u0635 \u0627\u0644\u0623\u0635\u0644\u064a' : 'Raw output'}
+          {tx(isAr, 'toolCardRawOutput_9d9cc1')}
         </button>
       </div>
       {raw ? <GenericToolRenderer toolCall={toolCall} isAr={isAr} /> :
@@ -895,10 +895,10 @@ function BatchRow({ row, label, isAr }: { row: BatchData['rows'][number]; label:
         <bdi className="font-mono truncate">{row.name}</bdi>
         {label && <bdi className="truncate text-[var(--ac-text-muted)]" title={label}>{label}</bdi>}
         <span className="ms-auto shrink-0" style={{ color: row.failed ? 'var(--ac-danger)' : 'var(--ac-success)' }}>
-          {row.failed ? (isAr ? '\u0641\u0634\u0644' : 'Failed') : (isAr ? '\u0646\u062c\u062d' : 'Succeeded')}
+          {row.failed ? (tx(isAr, 'toolCardFailed_2d3bff')) : (tx(isAr, 'toolCardSucceeded_2d0c20'))}
         </span>
       </button>
-      {open && <div id={id}><OutputView text={row.content || (isAr ? '\u0628\u0644\u0627 \u0645\u062e\u0631\u062c\u0627\u062a' : 'No output')} isAr={isAr} /></div>}
+      {open && <div id={id}><OutputView text={row.content || (tx(isAr, 'toolCardNoOutput_79f612'))} isAr={isAr} /></div>}
     </div>
   );
 }
@@ -909,7 +909,7 @@ function GenericToolRenderer({ toolCall, isAr }: { toolCall: ToolCall; isAr: boo
       {Object.keys(toolCall.args).length > 0 && (
         <div className="space-y-1">
           <span className="text-[10px] uppercase font-bold text-[var(--ac-text-muted)]">
-            {isAr ? 'المدخلات (Arguments)' : 'Arguments'}
+            {tx(isAr, 'toolCardArguments_8d8ad9')}
           </span>
           <pre
             className="p-2.5 rounded-lg font-mono text-xs overflow-x-auto border"
@@ -927,7 +927,7 @@ function GenericToolRenderer({ toolCall, isAr }: { toolCall: ToolCall; isAr: boo
       {toolCall.result && (
         <div className="space-y-1">
           <span className="text-[10px] uppercase font-bold text-[var(--ac-text-muted)]">
-            {isAr ? 'المخرجات (Result)' : 'Output'}
+            {tx(isAr, 'toolCardOutput_6e36ea')}
           </span>
           <OutputView text={toolCall.result} isAr={isAr} tail={toolCall.status === 'error'} />
         </div>
@@ -948,17 +948,17 @@ function StatusBadge({
 }) {
   if (status === 'done') {
     return (
-      <span className="flex shrink-0 items-center" style={{ color: 'var(--ac-success)' }} title={isAr ? 'مكتمل' : 'Done'}>
+      <span className="flex shrink-0 items-center" style={{ color: 'var(--ac-success)' }} title={tx(isAr, 'toolCardDone_fa201d')}>
         <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
-        <span className="sr-only">{isAr ? 'مكتمل' : 'Done'}</span>
+        <span className="sr-only">{tx(isAr, 'toolCardDone_fa201d')}</span>
       </span>
     );
   }
   if (status === 'running') {
     return (
-      <span className="flex shrink-0 items-center" style={{ color: 'var(--ac-gold)' }} title={isAr ? 'قيد التشغيل' : 'Running'}>
+      <span className="flex shrink-0 items-center" style={{ color: 'var(--ac-gold)' }} title={tx(isAr, 'toolCardRunning_a03888')}>
         <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
-        <span className="sr-only">{isAr ? 'قيد التشغيل' : 'Running'}</span>
+        <span className="sr-only">{tx(isAr, 'toolCardRunning_a03888')}</span>
       </span>
     );
   }
@@ -966,14 +966,14 @@ function StatusBadge({
     return (
       <span className="flex shrink-0 items-center gap-1 font-semibold" style={{ color: 'var(--ac-danger)' }}>
         <AlertCircle className="w-3.5 h-3.5" aria-hidden="true" />
-        <span className="text-[11px]">{isAr ? 'فشل' : 'Failed'}</span>
+        <span className="text-[11px]">{tx(isAr, 'toolCardFailed_2d3bff')}</span>
       </span>
     );
   }
   return (
-    <span className="flex shrink-0 items-center" style={{ color: 'var(--ac-text-dim)' }} title={isAr ? 'معلق' : 'Pending'}>
+    <span className="flex shrink-0 items-center" style={{ color: 'var(--ac-text-dim)' }} title={tx(isAr, 'toolCardPending_df86b8')}>
       <Clock className="w-3.5 h-3.5" aria-hidden="true" />
-      <span className="sr-only">{isAr ? 'معلق' : 'Pending'}</span>
+      <span className="sr-only">{tx(isAr, 'toolCardPending_df86b8')}</span>
     </span>
   );
 }

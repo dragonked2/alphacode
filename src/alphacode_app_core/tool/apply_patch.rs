@@ -950,7 +950,13 @@ fn parse_apply_patch(input: &str) -> Result<Vec<PatchHunk>> {
     }
 
     if hunks.is_empty() {
-        anyhow::bail!("No valid patch directives found");
+        anyhow::bail!(
+            "No valid patch directives found. Valid directives are: \
+             *** Begin Patch, *** Update File: <path>, *** Add File: <path>, \
+             *** Delete File: <path>, *** Move to: <path>, @@ hunks (lines prefixed \
+             ' ', '-', or '+'), *** End Patch. Headers such as \
+             '*** Update Test Expectation' are not directives."
+        );
     }
 
     Ok(hunks)
@@ -958,7 +964,7 @@ fn parse_apply_patch(input: &str) -> Result<Vec<PatchHunk>> {
 
 #[cfg(test)]
 mod replacement_tests {
-    use super::{apply_replacements, seek_sequence};
+    use super::{apply_replacements, parse_apply_patch, seek_sequence};
 
     #[test]
     fn apply_replacements_splices_sorted_segments() {
@@ -973,6 +979,27 @@ mod replacement_tests {
         );
         let joined: Vec<&str> = result.iter().map(|line| line.as_ref()).collect();
         assert_eq!(joined, ["a", "B1", "B2", "c", "d", "f"]);
+    }
+
+    #[test]
+    fn no_directives_error_lists_valid_vocabulary() {
+        let err = parse_apply_patch(
+            "*** Begin Patch\n*** Update Test Expectation\n@@\n- old\n+ new\n*** End Patch",
+        )
+        .unwrap_err()
+        .to_string();
+        for directive in [
+            "*** Update File:",
+            "*** Add File:",
+            "*** Delete File:",
+            "*** Move to:",
+            "@@",
+        ] {
+            assert!(
+                err.contains(directive),
+                "error must list {directive}: {err}"
+            );
+        }
     }
 
     #[test]

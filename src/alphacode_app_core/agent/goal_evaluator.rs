@@ -448,7 +448,7 @@ impl super::Agent {
         // `done_latch_exempt_tool`. Allowing `todo`/`plan` is what keeps a
         // finished session able to accept a new instruction instead of
         // deadlocking every tool call.
-        if done_latch_exempt_tool(tool_name) {
+        if done_latch_exempt_call(tool_name, input) {
             return None;
         }
         // Hunt bookkeeping is not new work: recording, reopening,
@@ -467,14 +467,21 @@ impl super::Agent {
         if resolved == "oob" && matches!(action, "poll" | "list" | "stop") {
             return None;
         }
-        Some(
-            "All tracked tasks are complete, so new action calls are paused. Summarize the \
-             results, or — if requested work remains (including hunt coverage gaps or \
-             blocked leads in the investigation ledger, which todo completion does not \
-             override) — reopen or add a todo item first; that re-arms tool execution. \
-             Investigation bookkeeping (status/attach/reopen/verify/export) stays allowed."
-                .to_string(),
-        )
+        Some(format!(
+            "[done-latch] Refused `{resolved}`{}: this turn's tracked tasks are all \
+             complete, so new action calls are paused. This is a completion latch, not a \
+             tool failure. Summarize the results, or — if requested work remains \
+             (including hunt coverage gaps or blocked leads in the investigation ledger, \
+             which todo completion does not override) — reopen or add a todo item first; \
+             that re-arms tool execution. Read-only observation (read/ls/alphagrep/\
+             websearch/webfetch, skill_manage read/list/info/search/load, read-only \
+             httpflow/http/browser actions, investigation bookkeeping) stays allowed.",
+            if action.is_empty() {
+                String::new()
+            } else {
+                format!(" action={action}")
+            }
+        ))
     }
 
     /// Serve a substantially identical read-only call from this turn's
@@ -759,6 +766,11 @@ pub(crate) fn done_latch_exempt_tool(tool_name: &str) -> bool {
         "read"
             | "read_file"
             | "file_read"
+            | "ls"
+            | "alphagrep"
+            | "code_nav"
+            | "websearch"
+            | "webfetch"
             | "git_status"
             | "git_log"
             | "git_diff"
@@ -769,6 +781,72 @@ pub(crate) fn done_latch_exempt_tool(tool_name: &str) -> bool {
             | "swarm"
             | "communicate"
     )
+}
+
+/// Per-action done-latch exemption for multi-action tools.
+///
+/// The name-only list above blocked pure observation that happened to live
+/// behind a multi-action tool: session evidence (Dec 17-22) shows 62 tool
+/// results replaced by the latch refusal, including `skill_manage`
+/// read/list/search and read-only `httpflow` calls the final summary needed
+/// to verify what it cited. Observation is not new work; only actions that
+/// mutate state or dispatch new probes stay gated.
+pub(crate) fn done_latch_exempt_call(tool_name: &str, input: Option<&serde_json::Value>) -> bool {
+    if done_latch_exempt_tool(tool_name) {
+        return true;
+    }
+    let resolved = crate::alphacode_tool_types::resolve_tool_name(tool_name);
+    let action = input
+        .and_then(|value| value.get("action"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let method = input
+        .and_then(|value| value.get("method"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("GET")
+        .trim()
+        .to_ascii_uppercase();
+    let read_only_method = matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS");
+    match resolved {
+        // `load` is read-only per the tool's own execution class; only
+        // reload/reload_all mutate the skill registry.
+        "skill_manage" => matches!(
+            action.as_str(),
+            "" | "load" | "read" | "list" | "info" | "search"
+        ),
+        "httpflow" => match action.as_str() {
+            "compare_preview" | "show_cookies" => true,
+            "" | "request" => read_only_method,
+            _ => false,
+        },
+        "http" => read_only_method,
+        // Mirrors the browser tool's own pure-read (retryable) action set,
+        // plus screenshot-free observation aliases.
+        "browser" => matches!(
+            action.as_str(),
+            "status"
+                | "list_tabs"
+                | "get_active_tab"
+                | "list_frames"
+                | "get_content"
+                | "snapshot"
+                | "interactables"
+                | "wait"
+                | "get_cookies"
+                | "list_cookies"
+                | "network_log"
+        ),
+        "investigation" => action != "execute",
+        "oob" => matches!(action.as_str(), "poll" | "list" | "stop"),
+        // HAR corpus reads verify evidence the summary cites;
+        // record/replay are new work. GraphQL introspection and ws
+        // connects send fresh probes to the target, so they stay
+        // gated like the httpflow graphql action.
+        "har" => matches!(action.as_str(), "list" | "search"),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -831,6 +909,11 @@ mod tests {
             "schedule",
             "read",
             "read_file",
+            "ls",
+            "alphagrep",
+            "code_nav",
+            "websearch",
+            "webfetch",
             "git_status",
             "swarm",
             "communicate",
@@ -842,18 +925,89 @@ mod tests {
         }
         // Action tools are still refused: the latch must keep its anchor
         // against a finished turn inventing more work.
-        for tool in [
-            "bash",
-            "skill_manage",
-            "write",
-            "edit",
-            "http",
-            "browser",
-            "alphagrep",
-        ] {
+        for tool in ["bash", "skill_manage", "write", "edit", "http", "browser"] {
             assert!(
                 !done_latch_exempt_tool(tool),
                 "{tool} must remain gated while the done latch is engaged"
+            );
+        }
+    }
+
+    #[test]
+    fn done_latch_exempts_read_only_actions_per_action() {
+        // Session evidence: skill_manage read/list/search and read-only
+        // httpflow calls were refused wholesale by the name-only list.
+        for (tool, input) in [
+            ("skill_manage", json!({"action": "read"})),
+            ("skill_manage", json!({"action": "list"})),
+            ("skill_manage", json!({"action": "info"})),
+            ("skill_manage", json!({"action": "search", "query": "idor"})),
+            (
+                "skill_manage",
+                json!({"action": "load", "name": "bugbounty"}),
+            ),
+            ("httpflow", json!({"action": "compare_preview"})),
+            ("httpflow", json!({"action": "show_cookies"})),
+            ("httpflow", json!({"action": "request", "method": "GET"})),
+            ("httpflow", json!({"url": "https://example.com"})),
+            ("http", json!({"method": "HEAD"})),
+            ("browser", json!({"action": "snapshot"})),
+            ("browser", json!({"action": "list_tabs"})),
+            ("investigation", json!({"action": "status"})),
+            ("ls", json!({})),
+            ("alphagrep", json!({"pattern": "todo"})),
+            (
+                "code_nav",
+                json!({"action": "definition", "file": "src/lib.rs"}),
+            ),
+            (
+                "code_nav",
+                json!({"action": "references", "file": "src/lib.rs"}),
+            ),
+            ("websearch", json!({"query": "x"})),
+            ("webfetch", json!({"url": "https://example.com"})),
+            ("har", json!({"action": "list"})),
+            ("har", json!({"action": "search", "query": "users/2"})),
+            ("oob", json!({"action": "poll"})),
+        ] {
+            assert!(
+                done_latch_exempt_call(tool, Some(&input)),
+                "{tool} {input} is observation and must stay allowed"
+            );
+        }
+        for (tool, input) in [
+            ("skill_manage", json!({"action": "reload_all"})),
+            ("httpflow", json!({"action": "request", "method": "POST"})),
+            ("httpflow", json!({"action": "race"})),
+            ("httpflow", json!({"action": "set_auth"})),
+            ("http", json!({"method": "DELETE"})),
+            ("browser", json!({"action": "click"})),
+            ("browser", json!({"action": "eval"})),
+            ("investigation", json!({"action": "execute"})),
+            ("bash", json!({"command": "ls"})),
+            (
+                "har",
+                json!({"action": "record", "url": "https://example.com"}),
+            ),
+            ("har", json!({"action": "replay", "index": 0})),
+            (
+                "graphql",
+                json!({"action": "introspect", "url": "https://example.com/graphql"}),
+            ),
+            (
+                "graphql",
+                json!({"action": "batch", "url": "https://example.com/graphql", "query": "{ me { id } }"}),
+            ),
+            ("ws", json!({"url": "wss://example.com/socket"})),
+            ("oob", json!({"action": "start"})),
+            (
+                "oob",
+                json!({"action": "start_dns", "base_domain": "example.com"}),
+            ),
+        ] {
+            assert!(
+                !done_latch_exempt_call(tool, Some(&input)),
+                "{tool} {input} is new work and must stay gated"
             );
         }
     }
@@ -949,6 +1103,7 @@ mod tests {
             untested_coverage: 4,
             blocked_items: 1,
             next_hypothesis: Some("upload extension bypass".to_string()),
+            ..Default::default()
         };
         let announced = "I'm continuing the hunt \u{2014} no more stopping.";
         assert_eq!(

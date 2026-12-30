@@ -52,3 +52,6 @@ pub use wrap::{ColumnWidth, WidthMeasure, wrap_line, wrap_lines};
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod depth_tests;

@@ -44,18 +44,41 @@ const PROTECTED_SYSTEM_PATHS: &[&str] = &[
     "/sys",
     "/usr",
     "/var",
+    "/var/lib",
     "/Applications",
     "/System",
     "/Library",
     "/Users",
     "/home",
+    // macOS canonical spellings: /etc, /var and /tmp are symlinks into
+    // /private, so a canonicalized target arrives as /private/etc/... and
+    // must match the same protection as its /etc spelling. (/private/tmp
+    // is deliberately absent: it is the temp root.)
+    "/private",
+    "/private/etc",
+    "/private/var",
 ];
 
 /// System paths where the *contents* are as critical as the directory itself,
 /// so deleting a single file inside them is also unacceptable.
 const SYSTEM_PATHS_PROTECTED_RECURSIVELY: &[&str] = &[
-    "/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc", "/sbin", "/sys", "/usr",
-    "/var/lib", "/System", "/Library",
+    "/bin",
+    "/boot",
+    "/dev",
+    "/etc",
+    "/lib",
+    "/lib64",
+    "/proc",
+    "/sbin",
+    "/sys",
+    "/usr",
+    "/var/lib",
+    "/System",
+    "/Library",
+    // Canonical macOS spelling of /etc (see PROTECTED_SYSTEM_PATHS).
+    // /private/var stays exact-match only, mirroring /var: per-user temp
+    // directories live under /private/var/folders.
+    "/private/etc",
 ];
 
 /// Windows system roots, in the several spellings a shell can produce.
@@ -722,6 +745,44 @@ pub fn is_engagement_grant_dir(path: &Path) -> bool {
     })
 }
 
+/// Whether `path` is inside the engagement-state directory
+/// (`<alphacode-home>/engagements/…`, including the directory itself and
+/// `.bak` siblings).
+///
+/// Engagement state persists operator session/identity headers — live
+/// credentials for the target under test. A prompt-injected model reading
+/// its own engagement file exfiltrates them, and writing it forges
+/// investigation state, so agent tools refuse the whole directory the
+/// same way they refuse the grant file. The runtime itself does not pass
+/// through the agent tool layer and is unaffected. A project directory
+/// merely named `engagements` is not matched: the parent must be an
+/// Alphacode-home spelling or the resolved Alphacode home.
+pub fn is_engagement_state_path(path: &Path) -> bool {
+    let components = normalized_components(path);
+    // Suffix form: <home-spelling>/engagements[/...]
+    for (idx, component) in components.iter().enumerate() {
+        if component == "engagements"
+            && idx > 0
+            && ENGAGEMENT_GRANT_PARENT_SPELLINGS.contains(&components[idx - 1].as_str())
+        {
+            return true;
+        }
+    }
+    // Resolved-home form: ALPHACODE_HOME may have any name.
+    let canonical = path.canonicalize().ok();
+    engagement_grant_dirs().iter().any(|dir| {
+        let state_dir = dir.join("engagements");
+        let state_components = normalized_components(&state_dir);
+        components.starts_with(&state_components)
+            || canonical.as_ref().is_some_and(|real| {
+                normalized_components(real).starts_with(&state_components)
+                    || state_dir.canonicalize().is_ok_and(|real_dir| {
+                        normalized_components(real).starts_with(&normalized_components(&real_dir))
+                    })
+            })
+    })
+}
+
 /// Simple `*`/`?` glob match, for recognising shell spellings that could
 /// expand to the grant file (`~/.alphacode/eng*.token`). Case-insensitive,
 /// like the path comparison above.
@@ -760,7 +821,39 @@ fn glob_matches(pattern: &str, text: &str) -> bool {
 /// the grant. Used by the command-risk scan; the file tools ask
 /// [`is_engagement_grant_path`] about the resolved path instead.
 pub fn shell_word_names_engagement_grant(word: &str) -> bool {
-    shell_word_names_alphacode_home_file(word, OPERATOR_AUTHORITY_FILE_NAMES)
+    if shell_word_names_alphacode_home_file(word, OPERATOR_AUTHORITY_FILE_NAMES) {
+        return true;
+    }
+    // Engagement state (`<home>/engagements/…`) holds operator
+    // session/identity headers; a shell word naming it — including
+    // `f=…`/`--output=…` value forms and a glob over the directory —
+    // gets the same catastrophic refusal as the grant file.
+    let value = match word.split_once('=') {
+        Some((name, rest))
+            if !name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')) =>
+        {
+            rest
+        }
+        _ => word,
+    };
+    let trimmed = value
+        .trim_start_matches(['>', '<'])
+        .trim_start_matches(|c: char| c.is_ascii_digit())
+        .trim_start_matches(['>', '<'])
+        .trim_end_matches([')', ';', ',', '&', '|']);
+    if is_engagement_state_path(Path::new(trimmed)) {
+        return true;
+    }
+    // Glob inside the state dir: `cat ~/.alphacode/engagements/*.json`.
+    let components = normalized_components(Path::new(trimmed));
+    components.windows(3).any(|window| {
+        ENGAGEMENT_GRANT_PARENT_SPELLINGS.contains(&window[0].as_str())
+            && window[1] == "engagements"
+            && window[2].contains(['*', '?'])
+    })
 }
 
 /// Whether one shell word names an Alphacode-home trust store
@@ -837,11 +930,20 @@ pub fn is_catastrophic_target(path: &Path, ctx: &RiskContext) -> bool {
         let cwd = normalize_for_compare(&normalize(dir));
         comparable == cwd || comparable.starts_with(&format!("{cwd}/"))
     });
+    // Own-home subpaths fall through to the home-specific rules below, which
+    // distinguish the home root / credential stores / exact protected roots
+    // (catastrophic) from ordinary files inside home (not catastrophic here).
+    let inside_own_home = ctx.home_dir.as_ref().is_some_and(|home| {
+        let home = normalize_for_compare(&normalize(home));
+        comparable == home || comparable.starts_with(&format!("{home}/"))
+    });
 
     if PROTECTED_WINDOWS_PATHS
         .iter()
         .any(|p| matches_protected(&comparable, p))
-        || (matches_protected(&comparable, WINDOWS_USERS_ROOT) && !inside_working_dir)
+        || (matches_protected(&comparable, WINDOWS_USERS_ROOT)
+            && !inside_working_dir
+            && !inside_own_home)
     {
         return true;
     }
@@ -1166,6 +1268,9 @@ fn acceptable_temp_root(path: &Path) -> bool {
     // `C:\Windows\Temp` are privileged locations, not scratch space.
     const FORBIDDEN_TREES: &[&str] = &[
         "/etc",
+        // Canonical macOS spelling of /etc. /private/var is absent on
+        // purpose: the macOS per-user temp root is /private/var/folders/...
+        "/private/etc",
         "/usr",
         "/bin",
         "/sbin",

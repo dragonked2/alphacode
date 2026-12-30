@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Download, RotateCcw } from 'lucide-react';
-import { useTranslation } from '../../i18n/useTranslation';
+import { useTranslation, tx } from '../../i18n/useTranslation';
 import { errorMessage } from '../../utils/helpers';
 import { bridge } from '../../services/bridge';
 
@@ -54,14 +54,14 @@ export function HtmlPreview({ source, title }: { source: string; title: string }
   }, [source, attempt]);
 
   if (current.status === 'loading') {
-    return <p role="status" className="p-4 text-sm text-[var(--ac-text-muted)]">{isAr ? 'جارٍ تجهيز معاينة HTML الآمنة…' : 'Loading safe HTML preview…'}</p>;
+    return <p role="status" className="p-4 text-sm text-[var(--ac-text-muted)]">{tx(isAr, 'workspacePreviewLoadingSafeHtmlPreview_dd0a0a')}</p>;
   }
   if (current.status === 'error') {
     return (
       <div className="ac-inline-error">
-        <span role="alert">{isAr ? 'تعذر تجهيز معاينة HTML آمنة. لم يتغير الملف الأصلي.' : 'Could not prepare a safe HTML preview. The source file is unchanged.'}</span>
+        <span role="alert">{tx(isAr, 'workspacePreviewCouldNotPrepareASafe_bba44d')}</span>
         <button type="button" onClick={() => setAttempt(value => value + 1)}>
-          <RotateCcw size={12} aria-hidden="true" /> {isAr ? 'إعادة المحاولة' : 'Retry preview'}
+          <RotateCcw size={12} aria-hidden="true" /> {tx(isAr, 'workspacePreviewRetryPreview_fd4c24')}
         </button>
       </div>
     );
@@ -101,7 +101,7 @@ export function WorkspaceMedia({ path, workingDir }: { path: string; workingDir:
       if (current) setState({
         key: requestKey,
         status: 'error',
-        message: errorMessage(error, isAr ? 'تعذر تحميل المعاينة.' : 'Could not load the preview.'),
+        message: errorMessage(error, tx(isAr, 'workspacePreviewCouldNotLoadThePreview_1904c6')),
       });
     });
     return () => {
@@ -112,7 +112,7 @@ export function WorkspaceMedia({ path, workingDir }: { path: string; workingDir:
   }, [path, workingDir, requestKey, isAr]);
 
   if (state.status === 'loading') {
-    return <p role="status" className="p-4 text-sm text-[var(--ac-text-muted)]">{isAr ? 'جارٍ تحميل المعاينة…' : 'Loading preview…'}</p>;
+    return <p role="status" className="p-4 text-sm text-[var(--ac-text-muted)]">{tx(isAr, 'workspacePreviewLoadingPreview_77b2ae')}</p>;
   }
   if (state.status === 'error') {
     return (
@@ -124,14 +124,14 @@ export function WorkspaceMedia({ path, workingDir }: { path: string; workingDir:
           {state.message && (
             <details className="mt-2 text-xs">
               <summary className="min-h-10 w-fit cursor-pointer py-2 text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ac-focus)]">
-                {isAr ? 'تفاصيل تقنية' : 'Technical details'}
+                {tx(isAr, 'panelBoundaryTechnicalDetails_9b64b8')}
               </summary>
               <pre dir="ltr" className="mt-1 max-h-32 max-w-full overflow-auto overscroll-contain whitespace-pre-wrap break-words text-left font-mono">{state.message}</pre>
             </details>
           )}
         </div>
         <button type="button" onClick={() => setAttempt(current => current + 1)}>
-          <RotateCcw size={12} aria-hidden="true" /> {isAr ? 'إعادة المحاولة' : 'Retry'}
+          <RotateCcw size={12} aria-hidden="true" /> {tx(isAr, 'appRetry_d89615')}
         </button>
       </div>
     );
@@ -141,12 +141,12 @@ export function WorkspaceMedia({ path, workingDir }: { path: string; workingDir:
     <div className="flex min-h-full min-w-0 flex-col bg-[var(--ac-bg-canvas)]">
       <div className="flex justify-end p-2">
         <a download={filename} href={state.url} className="inline-flex min-h-11 items-center gap-1.5 rounded-md px-3 py-2 text-xs text-[var(--ac-text-muted)] hover:bg-[var(--ac-control-hover)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ac-focus)]">
-          <Download size={14} aria-hidden="true" /> {isAr ? 'تنزيل' : 'Download'}
+          <Download size={14} aria-hidden="true" /> {tx(isAr, 'workspacePreviewDownload_adecfa')}
         </a>
       </div>
       {playbackError ? (
         <p role="alert" className="p-4 text-sm text-[var(--ac-text-muted)]">
-          {isAr ? 'يتعذر عرض هذا الملف هنا. يمكنك تنزيله.' : 'This file could not be displayed here. You can download it above.'}
+          {tx(isAr, 'workspacePreviewThisFileCouldNotBe_deee68')}
         </p>
       ) : state.mime.startsWith('image/') ? (
         <img src={state.url} alt={filename} className="mx-auto max-h-[65vh] max-w-full object-contain p-2" onError={() => setPlaybackError(true)} />

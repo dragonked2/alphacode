@@ -892,6 +892,222 @@ impl App {
     }
 }
 
+/// Normalize a search token/identity for comparison: lowercase alphanumerics
+/// only, so `provider-a`, `Provider A`, and `providera` are the same key and
+/// a concatenated query (`deepseekflash`) can match a segmented model id
+/// (`deepseek-v4-flash`) as a subsequence.
+pub(super) fn model_search_key(value: &str) -> String {
+    value
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn model_search_is_subsequence(needle: &str, haystack: &str) -> bool {
+    let mut chars = haystack.chars();
+    needle.chars().all(|want| chars.any(|got| got == want))
+}
+
+/// Provider identities a route can be scoped by: its provider label, its
+/// api method, and the profile id of an `openai-compatible:<profile>`
+/// method. Provider and method stay distinct columns; either may scope.
+pub(super) fn model_route_provider_keys(option: &PickerOption) -> Vec<String> {
+    let mut keys = vec![
+        model_search_key(&option.provider),
+        model_search_key(&option.api_method),
+    ];
+    if let Some((_, profile)) = option.api_method.split_once(':') {
+        keys.push(model_search_key(profile));
+    }
+    keys.retain(|key| !key.is_empty());
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
+/// Whether a query token names this route's provider. Exact normalized
+/// match, or a short prefix (>= 2 chars) like `lm` for `lmstudio`.
+/// Deliberately NOT fuzzy: a provider token must never fuzzy-match a
+/// different provider's method (the reported bug, where naming one
+/// provider listed another provider's models).
+pub(super) fn model_route_matches_provider_scope(option: &PickerOption, scope_key: &str) -> bool {
+    model_route_provider_keys(option)
+        .iter()
+        .any(|key| key == scope_key || (scope_key.len() >= 2 && key.starts_with(scope_key)))
+}
+
+/// Provider keys for configured providers, including ones whose models
+/// have not reached the catalog yet, so naming one scopes the search
+/// (possibly to an explained empty result) instead of falling through to
+/// fuzzy-matching other providers.
+fn configured_provider_scope_keys() -> Vec<String> {
+    let mut keys = Vec::new();
+    for profile in crate::provider_catalog::openai_compatible_profiles()
+        .iter()
+        .copied()
+    {
+        if crate::provider_catalog::openai_compatible_profile_is_configured(profile) {
+            let resolved = crate::provider_catalog::resolve_openai_compatible_profile(profile);
+            keys.push(model_search_key(&resolved.id));
+            keys.push(model_search_key(&resolved.display_name));
+        }
+    }
+    for name in crate::config::config().providers.keys() {
+        keys.push(model_search_key(name));
+    }
+    keys.retain(|key| !key.is_empty());
+    keys
+}
+
+pub(super) const MODEL_EFFORT_QUERY_TOKENS: &[&str] = &[
+    "none", "minimal", "low", "med", "medium", "high", "xhigh", "max",
+];
+
+/// Split a model-picker query into (provider scope, effort, model tokens).
+/// A token scopes the search when it names a provider present in the
+/// entries or a configured provider; an effort token filters variants.
+pub(super) fn parse_model_picker_query(
+    picker: &InlineInteractiveState,
+) -> (Option<String>, Option<String>, Vec<String>) {
+    let tokens: Vec<String> = picker
+        .filter
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+    let configured = configured_provider_scope_keys();
+    let mut scope = None;
+    let mut effort = None;
+    let mut model_tokens = Vec::new();
+    // Also treat the full normalized query as a provider scope (e.g. "lm stu" -> "lmstu").
+    let full_key = model_search_key(&picker.filter);
+    let full_scope = if !full_key.is_empty() && full_key.len() >= 2 {
+        configured
+            .iter()
+            .any(|known| known == &full_key || known.starts_with(&full_key))
+            || picker.entries.iter().any(|entry| {
+                entry.options.iter().any(|option| {
+                    model_route_provider_keys(option)
+                        .iter()
+                        .any(|known| known == &full_key || known.starts_with(&full_key))
+                })
+            })
+    } else {
+        false
+    };
+    if full_scope {
+        return (Some(full_key), None, Vec::new());
+    }
+    for (token_index, token) in tokens.into_iter().enumerate() {
+        let key = model_search_key(&token);
+        if key.is_empty() {
+            continue;
+        }
+        if scope.is_none()
+            && (configured.iter().any(|known| {
+                known == &key || (token_index == 0 && key.len() >= 2 && known.starts_with(&key))
+            }) || picker.entries.iter().any(|entry| {
+                entry.options.iter().any(|option| {
+                    model_route_provider_keys(option).iter().any(|known| {
+                        known == &key
+                            || (token_index == 0 && key.len() >= 2 && known.starts_with(&key))
+                    })
+                })
+            }))
+        {
+            scope = Some(key);
+        } else if effort.is_none()
+            && MODEL_EFFORT_QUERY_TOKENS.contains(&key.as_str())
+            && picker.entries.iter().any(|entry| entry.effort.is_some())
+        {
+            effort = Some(match key.as_str() {
+                "med" => "medium".to_string(),
+                other => other.to_string(),
+            });
+        } else {
+            model_tokens.push(token);
+        }
+    }
+    (scope, effort, model_tokens)
+}
+
+/// Score model tokens against a model name. Every token must match (AND
+/// semantics): as a normalized subsequence (concatenated query against a
+/// segmented id) or by the typo-tolerant fuzzy matcher.
+fn model_tokens_score(tokens: &[String], name: &str, pretty_family: &str) -> Option<i32> {
+    if tokens.is_empty() {
+        return Some(0);
+    }
+    let name_key = model_search_key(name);
+    let pretty_key = model_search_key(pretty_family);
+    let mut total = 0i32;
+    for token in tokens {
+        let key = model_search_key(token);
+        let subsequence = (!key.is_empty()
+            && (model_search_is_subsequence(&key, &name_key)
+                || model_search_is_subsequence(&key, &pretty_key)))
+        .then_some(120 + (key.len() as i32) * 4);
+        let fuzzy = crate::alphacode_fuzzy::fuzzy_score_tokens(token, name)
+            .into_iter()
+            .chain(crate::alphacode_fuzzy::fuzzy_score_tokens(
+                token,
+                pretty_family,
+            ))
+            .max();
+        total = total.saturating_add(subsequence.into_iter().chain(fuzzy).max()?);
+    }
+    Some(total)
+}
+
+/// Collapse reasoning-effort variants to one row per model+route,
+/// keeping the current, then default, then `high` variant as the
+/// representative. Order of first appearance is preserved.
+pub(super) fn collapse_model_effort_variants(
+    picker: &InlineInteractiveState,
+    indices: Vec<usize>,
+) -> Vec<usize> {
+    fn preference(entry: &PickerEntry) -> (bool, bool, bool) {
+        (
+            entry.is_current,
+            entry.is_default,
+            entry.effort.as_deref() == Some("high"),
+        )
+    }
+    let mut out: Vec<usize> = Vec::new();
+    let mut groups: std::collections::HashMap<(String, String, String), usize> =
+        std::collections::HashMap::new();
+    for index in indices {
+        let entry = &picker.entries[index];
+        if entry.effort.is_none() {
+            out.push(index);
+            continue;
+        }
+        let base = entry
+            .name
+            .rsplit_once(" (")
+            .map(|(base, _)| base.to_string())
+            .unwrap_or_else(|| entry.name.clone());
+        let route = entry.active_option();
+        let key = (
+            base,
+            route.map(|r| r.provider.clone()).unwrap_or_default(),
+            route.map(|r| r.api_method.clone()).unwrap_or_default(),
+        );
+        match groups.get(&key) {
+            None => {
+                groups.insert(key, out.len());
+                out.push(index);
+            }
+            Some(&position) => {
+                if preference(entry) > preference(&picker.entries[out[position]]) {
+                    out[position] = index;
+                }
+            }
+        }
+    }
+    out
+}
+
 impl App {
     pub(in crate::alphacode_tui::tui::app) fn picker_fuzzy_score(
         pattern: &str,
@@ -911,75 +1127,88 @@ impl App {
             return;
         }
         if picker.filter.is_empty() {
-            picker.filtered = (0..picker.entries.len()).collect();
+            let all: Vec<usize> = (0..picker.entries.len()).collect();
+            picker.filtered = if picker.kind == PickerKind::Model {
+                collapse_model_effort_variants(picker, all)
+            } else {
+                all
+            };
         } else {
             let query = picker.filter.trim();
-            // Prepare the query once per keystroke instead of re-parsing and
-            // re-lowercasing it for every entry.
+            let is_model_picker = picker.kind == PickerKind::Model
+                && picker
+                    .entries
+                    .iter()
+                    .any(|entry| matches!(entry.action, PickerAction::Model));
+            // Model search is scoped, not a fuzzy bag of columns: a token
+            // naming a provider restricts results to that provider's
+            // routes, an effort token filters variants, and the remaining
+            // tokens must all match the model name. Other pickers keep the
+            // generic fuzzy filter.
+            let (scope, effort_filter, model_tokens) = if is_model_picker {
+                parse_model_picker_query(picker)
+            } else {
+                (None, None, Vec::new())
+            };
             let prepared = crate::alphacode_fuzzy::PreparedTokenQuery::new(&picker.filter);
-            // Reuse the route search buffer across entries and alternate
-            // routes; formatting a fresh String for every candidate adds
-            // allocator churn while a user types in a large model catalog.
-            let mut model_route_search = String::new();
             let mut scored: Vec<(usize, bool, i32, Option<usize>)> = picker
                 .entries
                 .iter()
                 .enumerate()
                 .filter_map(|(i, m)| {
-                    model_route_search.clear();
                     let is_model_entry =
                         picker.kind == PickerKind::Model && matches!(m.action, PickerAction::Model);
-                    let pretty_model_family = is_model_entry.then(|| {
-                        crate::alphacode_tui::tui::app::helpers::model_names::
-                            pretty_known_model_family(&m.name)
-                            .unwrap_or_default()
-                    });
-                    if is_model_entry {
-                        let route = m.active_option();
-                        model_route_search.push_str(&m.name);
-                        model_route_search.push(' ');
-                        model_route_search
-                            .push_str(pretty_model_family.as_deref().unwrap_or_default());
-                        if let Some(route) = route {
-                            model_route_search.push(' ');
-                            model_route_search.push_str(&route.provider);
-                            model_route_search.push(' ');
-                            model_route_search.push_str(&route.api_method);
-                            model_route_search.push(' ');
-                            model_route_search.push_str(&route.detail);
+                    let matched: Option<(i32, Option<usize>)> = if is_model_entry {
+                        if let Some(effort) = &effort_filter
+                            && m.effort.as_deref() != Some(effort.as_str())
+                        {
+                            return None;
                         }
-                    } else {
-                        model_route_search.push_str(&picker.filter_text(m));
-                    }
-                    let mut matched = prepared
-                        .score(&model_route_search)
-                        .map(|score| (score, None));
-                    // A model can have multiple providers. Search its other
-                    // routes when the active one does not match, and select
-                    // the matching route so Enter uses what the user found.
-                    if matched.is_none() && is_model_entry && m.options.len() > 1 {
+                        let pretty = crate::alphacode_tui::tui::app::helpers::model_names::
+                            pretty_known_model_family(&m.name)
+                            .unwrap_or_default();
+                        let name_score = model_tokens_score(&model_tokens, &m.name, &pretty)?;
+                        // Pick the route the user scoped to (or the best
+                        // configured route) so Enter uses what they found.
+                        let mut best: Option<(i32, Option<usize>)> = None;
                         for (option_index, route) in m.options.iter().enumerate() {
-                            if option_index == m.selected_option {
+                            if let Some(scope_key) = &scope
+                                && !model_route_matches_provider_scope(route, scope_key)
+                            {
                                 continue;
                             }
-                            model_route_search.clear();
-                            model_route_search.push_str(&m.name);
-                            model_route_search.push(' ');
-                            model_route_search
-                                .push_str(pretty_model_family.as_deref().unwrap_or_default());
-                            model_route_search.push(' ');
-                            model_route_search.push_str(&route.provider);
-                            model_route_search.push(' ');
-                            model_route_search.push_str(&route.api_method);
-                            model_route_search.push(' ');
-                            model_route_search.push_str(&route.detail);
-                            if let Some(score) = prepared.score(&model_route_search)
-                                && matched.as_ref().is_none_or(|(best, _)| score > *best)
+                            // Configured custom-provider routes rank above
+                            // generic catalog routes for the same model.
+                            let configured_bonus = if route.available
+                                && route.api_method.starts_with("openai-compatible:")
                             {
-                                matched = Some((score, Some(option_index)));
+                                40
+                            } else if route.available {
+                                10
+                            } else {
+                                0
+                            };
+                            let score = name_score + configured_bonus;
+                            if best
+                                .as_ref()
+                                .is_none_or(|(best_score, _)| score > *best_score)
+                            {
+                                best = Some((
+                                    score,
+                                    (option_index != m.selected_option).then_some(option_index),
+                                ));
                             }
                         }
-                    }
+                        if m.options.is_empty() && scope.is_none() {
+                            Some((name_score, None))
+                        } else {
+                            best
+                        }
+                    } else {
+                        prepared
+                            .score(&picker.filter_text(m))
+                            .map(|score| (score, None))
+                    };
                     matched.map(|(s, option)| {
                         let usage_bonus = m.usage_score.min(i32::MAX as u32) as i32;
                         let bonus = usage_bonus.saturating_add(if m.recommended { 5 } else { 0 });
@@ -1002,7 +1231,21 @@ impl App {
                     )
                     .then_with(|| picker.entries[a.0].name.cmp(&picker.entries[b.0].name))
             });
-            picker.filtered = scored
+            if is_model_picker {
+                // Batch variants are a different product surface: hide
+                // them unless queried (or they are the only matches).
+                let wants_batch = model_tokens
+                    .iter()
+                    .any(|token| model_search_key(token).contains("batch"));
+                if !wants_batch
+                    && scored
+                        .iter()
+                        .any(|(i, ..)| !picker.entries[*i].name.contains(":batch"))
+                {
+                    scored.retain(|(i, ..)| !picker.entries[*i].name.contains(":batch"));
+                }
+            }
+            let mut filtered: Vec<usize> = scored
                 .into_iter()
                 .map(|(i, _, _, option)| {
                     if let Some(option) = option {
@@ -1011,6 +1254,10 @@ impl App {
                     i
                 })
                 .collect();
+            if is_model_picker && effort_filter.is_none() {
+                filtered = collapse_model_effort_variants(picker, filtered);
+            }
+            picker.filtered = filtered;
         }
         if picker.filtered.is_empty() {
             picker.selected = 0;

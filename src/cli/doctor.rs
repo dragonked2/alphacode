@@ -24,31 +24,31 @@ use crate::alphacode_core::output_enhance as enhance;
 /// One section of the report. `ok` is `None` for informational rows that are
 /// not pass/fail (versions, paths).
 struct Check {
-    label: &'static str,
+    label: String,
     ok: Option<bool>,
     detail: String,
 }
 
 impl Check {
-    fn pass(label: &'static str, detail: impl Into<String>) -> Self {
+    fn pass(label: impl Into<String>, detail: impl Into<String>) -> Self {
         Self {
-            label,
+            label: label.into(),
             ok: Some(true),
             detail: detail.into(),
         }
     }
 
-    fn fail(label: &'static str, detail: impl Into<String>) -> Self {
+    fn fail(label: impl Into<String>, detail: impl Into<String>) -> Self {
         Self {
-            label,
+            label: label.into(),
             ok: Some(false),
             detail: detail.into(),
         }
     }
 
-    fn info(label: &'static str, detail: impl Into<String>) -> Self {
+    fn info(label: impl Into<String>, detail: impl Into<String>) -> Self {
         Self {
-            label,
+            label: label.into(),
             ok: None,
             detail: detail.into(),
         }
@@ -101,6 +101,17 @@ fn collect_checks() -> Vec<Check> {
         "version",
         format!("alphacode {}", crate::alphacode_build_meta::version()),
     ));
+    if let Ok(cwd) = std::env::current_dir()
+        && super::startup::cwd_inside_build_output(&cwd)
+    {
+        checks.push(Check::fail(
+            "working directory",
+            format!(
+                "{} is inside Cargo build output (target/); relative paths resolve there, not at the project root — cd to the project root",
+                cwd.display()
+            ),
+        ));
+    }
     checks.push(Check::info(
         "binary",
         std::env::current_exe()
@@ -216,8 +227,180 @@ fn collect_checks() -> Vec<Check> {
         .filter(|pid| *pid != self_pid)
         .collect();
     checks.push(other_sessions_check(&other_pids));
+    checks.extend(mcp_config_checks());
+    checks.extend(environment_checks());
+    checks.extend(platform_checks());
 
     checks
+}
+
+/// Environment layer (tools, LSP servers, provider credentials,
+/// subscription logins, disk, signing) from `alphacode_platform`.
+/// Warn rows carry their fix hint inline so the report is actionable
+/// without a second lookup.
+fn environment_checks() -> Vec<Check> {
+    use crate::alphacode_platform::doctor_env::{CheckStatus, collect_env_checks};
+    let home = dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
+    let alphacode_home = std::env::var_os("ALPHACODE_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| home.join(".alphacode"));
+    collect_env_checks(&home, &alphacode_home)
+        .into_iter()
+        .map(|check| {
+            let detail = match &check.fix_hint {
+                Some(fix) => format!("{} — fix: {fix}", check.detail),
+                None => check.detail.clone(),
+            };
+            match check.status {
+                CheckStatus::Ok => Check::pass(check.label, detail),
+                CheckStatus::Warn => Check::fail(check.label, detail),
+                CheckStatus::Info => Check::info(check.label, detail),
+            }
+        })
+        .collect()
+}
+
+/// Platform layer: model-catalog cache state, local model runtimes
+/// (Ollama / LM Studio / llama.cpp discovery, bounded probes), and
+/// `[models]` per-agent preference validation. All read-only; a
+/// missing catalog or no local runtime is information, not failure.
+fn platform_checks() -> Vec<Check> {
+    let mut checks = Vec::new();
+    let catalog = crate::alphacode_platform::cached_catalog();
+    if catalog.is_empty() {
+        checks.push(Check::info(
+            "model catalog",
+            "no cached catalog yet — it syncs in the background at startup",
+        ));
+    } else {
+        let age_hours = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|now| now.as_secs().saturating_sub(catalog.fetched_at_unix) / 3600)
+            .unwrap_or(0);
+        checks.push(Check::pass(
+            "model catalog",
+            format!(
+                "{} providers, {} models (synced {age_hours}h ago)",
+                catalog.providers.len(),
+                catalog.model_count()
+            ),
+        ));
+    }
+
+    let local = crate::alphacode_platform::local_models::discover_local_models(|key| {
+        std::env::var(key).ok()
+    });
+    if local.is_empty() {
+        checks.push(Check::info(
+            "local models",
+            "no local runtime answered (Ollama / LM Studio / llama.cpp)",
+        ));
+    } else {
+        let names: Vec<String> = local
+            .iter()
+            .take(8)
+            .map(|model| model.route_key())
+            .collect();
+        checks.push(Check::pass(
+            "local models",
+            format!(
+                "{} discovered: {}{}",
+                local.len(),
+                names.join(", "),
+                if local.len() > names.len() {
+                    ", …"
+                } else {
+                    ""
+                }
+            ),
+        ));
+    }
+
+    let prefs = crate::alphacode_platform::model_prefs();
+    if !prefs.by_role.is_empty() {
+        let warnings = prefs.validate_keys();
+        if warnings.is_empty() {
+            let entries: Vec<String> = prefs
+                .by_role
+                .iter()
+                .map(|(role, model)| format!("{role}={model}"))
+                .collect();
+            checks.push(Check::pass(
+                "model preferences",
+                format!("[models] {}", entries.join(", ")),
+            ));
+        } else {
+            for warning in warnings {
+                checks.push(Check::fail("model preferences", warning));
+            }
+        }
+    }
+    checks
+}
+
+/// MCP servers whose configured command is a path that no longer exists
+/// (e.g. a stale Store-app install path in ~/.alphacode/mcp.json) fail to
+/// spawn on every session. Surface them once here with the fix, instead
+/// of an ERROR line per connect attempt.
+fn mcp_config_checks() -> Vec<Check> {
+    let config = crate::mcp::McpConfig::load();
+    let stale: Vec<String> = config
+        .servers
+        .iter()
+        .filter(|(_, server)| server.is_enabled())
+        .filter_map(|(name, server)| {
+            stale_mcp_command(&server.command).map(|command| format!("{name} ({command})"))
+        })
+        .collect();
+    let mut checks = vec![mcp_stale_check(stale)];
+    // Trust rows: unpinned/changed provenance pins, shell-wrapper commands,
+    // unpinned npx packages, remote plain-http URLs. A changed pin is a
+    // hard refusal at connect time; the rest are warnings the user should
+    // see before the server next runs. Doctor is read-only: it never
+    // records or approves a pin.
+    let warnings = crate::mcp::doctor_warnings(&config);
+    if warnings.is_empty() {
+        if config.servers.values().any(|server| server.is_enabled()) {
+            checks.push(Check::pass(
+                "mcp trust",
+                "all enabled servers pinned; no shell wrappers, unpinned packages,                  or remote http URLs",
+            ));
+        }
+    } else {
+        for warning in warnings {
+            checks.push(Check::fail(
+                format!("mcp trust: {}", warning.server),
+                format!("{} — fix: {}", warning.message, warning.fix),
+            ));
+        }
+    }
+    checks
+}
+
+/// A command is stale when it is spelled as a path (contains a separator)
+/// but does not exist. Bare names resolve via PATH at spawn time and are
+/// not judged here.
+fn stale_mcp_command(command: &str) -> Option<&str> {
+    let command = command.trim();
+    if command.is_empty() || !(command.contains('/') || command.contains('\\')) {
+        return None;
+    }
+    (!std::path::Path::new(command).exists()).then_some(command)
+}
+
+fn mcp_stale_check(stale: Vec<String>) -> Check {
+    if stale.is_empty() {
+        Check::pass("mcp config", "no stale server paths")
+    } else {
+        Check::fail(
+            "mcp config",
+            format!(
+                "stale server command path(s): {} — update or remove these entries in \
+                 ~/.alphacode/mcp.json",
+                stale.join(", ")
+            ),
+        )
+    }
 }
 
 /// The other-sessions row: pass when none, informational otherwise.
@@ -390,14 +573,14 @@ fn render_human(
     // break the alignment of every row below it.
     let label_width = checks
         .iter()
-        .map(|c| enhance::display_width(c.label))
+        .map(|c| enhance::display_width(&c.label))
         .max()
         .unwrap_or(10);
     for check in checks {
         println!(
             "{}{}  {}",
             marker(check),
-            enhance::pad_end_to(check.label, label_width),
+            enhance::pad_end_to(&check.label, label_width),
             check.detail
         );
     }
@@ -481,8 +664,8 @@ fn render_json(
 #[cfg(test)]
 mod tests {
     use super::{
-        auto_update_check, install_command_detail, update_check_description, update_command_detail,
-        update_safety_detail,
+        auto_update_check, install_command_detail, mcp_stale_check, stale_mcp_command,
+        update_check_description, update_command_detail, update_safety_detail,
     };
     use std::time::{Duration, SystemTime};
 
@@ -517,7 +700,10 @@ update safety (source): source updates use git pull --ff-only and stop rather th
 
     #[test]
     fn doctor_collects_the_update_rows() {
-        let labels: Vec<&str> = super::collect_checks().iter().map(|c| c.label).collect();
+        let labels: Vec<String> = super::collect_checks()
+            .into_iter()
+            .map(|c| c.label)
+            .collect();
         for expected in [
             "version",
             "binary",
@@ -527,7 +713,7 @@ update safety (source): source updates use git pull --ff-only and stop rather th
             "update safety",
         ] {
             assert!(
-                labels.contains(&expected),
+                labels.iter().any(|l| l == expected),
                 "doctor output is missing the {expected:?} row; got {labels:?}"
             );
         }
@@ -575,6 +761,22 @@ update safety (source): source updates use git pull --ff-only and stop rather th
         );
         assert_eq!(
             auto_update_check(Some(AutoUpdateSkipReason::DisabledByEnv)).ok,
+            Some(false)
+        );
+    }
+    #[test]
+    fn stale_mcp_command_flags_missing_paths_only() {
+        assert_eq!(stale_mcp_command("npx"), None);
+        assert_eq!(stale_mcp_command(""), None);
+        assert_eq!(
+            stale_mcp_command("/nonexistent/store-app/node_repl.exe"),
+            Some("/nonexistent/store-app/node_repl.exe")
+        );
+        let exe = std::env::current_exe().unwrap();
+        assert_eq!(stale_mcp_command(&exe.to_string_lossy()), None);
+        assert_eq!(mcp_stale_check(Vec::new()).ok, Some(true));
+        assert_eq!(
+            mcp_stale_check(vec!["node_repl (/gone/node_repl.exe)".to_string()]).ok,
             Some(false)
         );
     }

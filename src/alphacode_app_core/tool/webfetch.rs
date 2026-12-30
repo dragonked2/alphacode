@@ -262,22 +262,37 @@ async fn resolve_all(
     }
     static DNS_SLOTS: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
         std::sync::OnceLock::new();
-    let permit = DNS_SLOTS
-        .get_or_init(|| {
-            std::sync::Arc::new(tokio::sync::Semaphore::new(
-                MAX_CONCURRENT_DNS_SAFETY_CHECKS,
-            ))
-        })
-        .clone()
-        .try_acquire_owned()
-        .context("DNS safety checks are at capacity; retry shortly")?;
-    // DNS is inside the caller's total deadline, not in addition to it.
+    // Queue for a DNS slot instead of failing fast: try_acquire made
+    // a 16-wide parallel webfetch run deterministically error ~half
+    // its calls. Waiting is bounded by the caller's deadline (or the
+    // DNS safety timeout when there is none), so queueing cannot hang
+    // a call past its budget.
     let dns_timeout = match deadline {
         Some((deadline, timeout_secs)) => {
             DNS_SAFETY_TIMEOUT.min(remaining_budget(deadline, timeout_secs)?)
         }
         None => DNS_SAFETY_TIMEOUT,
     };
+    let queue_started = Instant::now();
+    let permit = tokio::time::timeout(
+        dns_timeout,
+        DNS_SLOTS
+            .get_or_init(|| {
+                std::sync::Arc::new(tokio::sync::Semaphore::new(
+                    MAX_CONCURRENT_DNS_SAFETY_CHECKS,
+                ))
+            })
+            .clone()
+            .acquire_owned(),
+    )
+    .await
+    .context("DNS safety checks are at capacity; retry shortly")?
+    .context("DNS safety semaphore closed")?;
+    // Queue wait and resolution share the one DNS budget.
+    let dns_timeout = dns_timeout
+        .checked_sub(queue_started.elapsed())
+        .filter(|remaining| !remaining.is_zero())
+        .context("DNS safety check timed out")?;
     tokio::time::timeout(
         dns_timeout,
         tokio::task::spawn_blocking(move || {
@@ -782,8 +797,18 @@ pub(crate) async fn guarded_client_for_target(
 /// address (the worst case is a stale-but-public IP for the TTL). The
 /// loopback allowance is part of the cache key, so a client built under
 /// the user-directed loopback exception is never reused without it.
-const PINNED_CLIENT_TTL: Duration = Duration::from_secs(30);
-const PINNED_CLIENT_LIMIT: usize = 32;
+///
+/// 120s / 128 hosts, not 30s / 32: agent cadence between fetches of
+/// the same host routinely exceeds 30s (model generation in between),
+/// and a breadth run touches more than 32 hosts, so the old bounds
+/// evicted/expired most entries before reuse and paid a fresh DNS
+/// resolution + client build per fetch. The stale-answer exposure is
+/// unchanged in kind — pinned answers are re-checked against policy
+/// on every reuse, and pinning can only ever reach an address that
+/// passed the SSRF check — only the window grows, still hard-bounded
+/// by both constants (oldest evicted past the limit).
+const PINNED_CLIENT_TTL: Duration = Duration::from_secs(120);
+const PINNED_CLIENT_LIMIT: usize = 128;
 
 struct PinnedClient {
     client: reqwest::Client,
@@ -2455,6 +2480,15 @@ mod tests {
             inserted + Duration::from_secs(1)
         ));
         assert!(!pinned_client_fresh(inserted, inserted + PINNED_CLIENT_TTL));
+        // Bounds stay hard but cover agent cadence / breadth runs:
+        // past the old 30s TTL an entry is still reusable, and the
+        // cache holds more than the old 32 hosts before evicting.
+        assert!(pinned_client_fresh(
+            inserted,
+            inserted + Duration::from_secs(31)
+        ));
+        assert_eq!(PINNED_CLIENT_TTL, Duration::from_secs(120));
+        assert_eq!(PINNED_CLIENT_LIMIT, 128);
     }
 
     fn direct_fetch_test_context() -> ToolContext {

@@ -35,6 +35,7 @@ pub mod embedding_backend;
 #[cfg(not(feature = "embeddings"))]
 pub mod embedding_stub;
 pub mod env;
+pub mod extensibility;
 pub mod gateway;
 pub mod generated_image;
 pub mod github;
@@ -78,6 +79,7 @@ pub mod session_metrics;
 pub mod side_panel;
 pub mod sidecar;
 pub mod skill;
+pub mod skill_packs;
 pub mod soft_interrupt_store;
 pub mod sponsors;
 pub mod stdin_detect;

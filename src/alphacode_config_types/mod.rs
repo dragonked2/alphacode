@@ -418,6 +418,7 @@ pub enum NamedProviderType {
     #[serde(alias = "openai-compatible", alias = "openai_compatible")]
     #[default]
     OpenAiCompatible,
+    #[serde(alias = "openrouter", alias = "open_router")]
     OpenRouter,
 }
 
@@ -1738,3 +1739,6 @@ pub struct LaunchHotkeysConfig {
 #[cfg(test)]
 #[path = "reasoning_display_defaults_tests.rs"]
 mod reasoning_display_defaults_tests;
+
+#[cfg(test)]
+mod depth_tests;

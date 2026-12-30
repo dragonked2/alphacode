@@ -151,6 +151,7 @@ impl Bridge {
                         .map(|id| json!({"id": id, "provider": self.provider}))
                         .collect()
                 });
+            enrich_model_options_badges(&mut self.model_options);
             self.runtime_catalog_known = true;
             let mapped_model =
                 hidden_pool_models_to_display_names(vec![std::mem::take(&mut self.model)])
@@ -218,6 +219,83 @@ impl Bridge {
             return Value::Null;
         }
         json!(self.runtime_available)
+    }
+}
+
+/// Attach platform-catalog capability badges to model picker options.
+/// The daemon payload carries ids/providers/routes only; badges come
+/// from the cached models.dev catalog (`model-catalog.json` under the
+/// AlphaCode home) when it knows the model. Unknown models get no
+/// badges — the picker shows nothing rather than guessing — and
+/// daemon-supplied badges are never overwritten.
+fn enrich_model_options_badges(options: &mut [Value]) {
+    if options
+        .iter()
+        .all(|option| option.get("badges").is_some_and(Value::is_array))
+    {
+        return;
+    }
+    let Some(catalog) = load_platform_catalog() else {
+        return;
+    };
+    for option in options.iter_mut() {
+        enrich_model_option_badges(option, &catalog);
+    }
+}
+
+fn load_platform_catalog() -> Option<crate::alphacode_platform::catalog::ModelCatalog> {
+    let home = std::env::var_os("ALPHACODE_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(|home| std::path::PathBuf::from(home).join(".alphacode"))
+        })?;
+    crate::alphacode_platform::catalog::load_cached_catalog(&home)
+}
+
+fn enrich_model_option_badges(
+    option: &mut Value,
+    catalog: &crate::alphacode_platform::catalog::ModelCatalog,
+) {
+    if option.get("badges").is_some_and(Value::is_array) {
+        return;
+    }
+    let Some(id) = option.get("id").and_then(Value::as_str) else {
+        return;
+    };
+    let provider = option
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    // Provider-qualified lookup first (bare ids can be ambiguous across
+    // providers, and the catalog refuses to guess those).
+    let found = provider
+        .split('·')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .find_map(|part| catalog.lookup(&format!("{part}/{id}")))
+        .or_else(|| catalog.lookup(id));
+    let Some(model) = found else {
+        return;
+    };
+    let badges = model.badges();
+    if badges.is_empty() {
+        return;
+    }
+    let capabilities = &model.capabilities;
+    if let Some(object) = option.as_object_mut() {
+        object.insert("badges".to_string(), json!(badges));
+        object.insert(
+            "capabilities".to_string(),
+            json!({
+                "vision": capabilities.vision,
+                "tools": capabilities.tool_calling,
+                "reasoning": capabilities.reasoning,
+                "local": model.local,
+                "context_window": capabilities.context_window,
+            }),
+        );
     }
 }
 
@@ -784,5 +862,46 @@ mod definitions_cache_tests {
             built,
             built + GUI_DEFINITIONS_TTL + Duration::from_secs(3600)
         ));
+    }
+}
+
+#[cfg(test)]
+mod model_badge_tests {
+    use super::enrich_model_option_badges;
+    use serde_json::json;
+
+    fn catalog() -> crate::alphacode_platform::catalog::ModelCatalog {
+        crate::alphacode_platform::catalog::parse_catalog_json(
+            br#"{"acme":{"id":"acme","name":"Acme","models":{"vision-1":{"id":"vision-1","name":"Vision 1","attachment":true,"reasoning":true,"tool_call":true,"modalities":{"input":["text","image"],"output":["text"]},"limit":{"context":200000,"output":8000}}}}}"#,
+            0,
+            None,
+        )
+        .expect("catalog parses")
+    }
+
+    #[test]
+    fn badges_attach_from_catalog_and_unknown_models_stay_bare() {
+        let catalog = catalog();
+        let mut known = json!({"id": "vision-1", "provider": "acme"});
+        enrich_model_option_badges(&mut known, &catalog);
+        let badges: Vec<&str> = known["badges"]
+            .as_array()
+            .expect("badges")
+            .iter()
+            .filter_map(|b| b.as_str())
+            .collect();
+        assert!(badges.contains(&"vision"), "{badges:?}");
+        assert!(badges.contains(&"tools"), "{badges:?}");
+        assert!(badges.contains(&"200k ctx"), "{badges:?}");
+        assert_eq!(known["capabilities"]["context_window"], 200000);
+
+        let mut unknown = json!({"id": "nope-9", "provider": "acme"});
+        enrich_model_option_badges(&mut unknown, &catalog);
+        assert!(unknown.get("badges").is_none());
+
+        // Daemon-supplied badges win.
+        let mut preset = json!({"id": "vision-1", "provider": "acme", "badges": ["local"]});
+        enrich_model_option_badges(&mut preset, &catalog);
+        assert_eq!(preset["badges"], json!(["local"]));
     }
 }

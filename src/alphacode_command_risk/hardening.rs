@@ -299,7 +299,7 @@ impl<'a> SegmentInfo<'a> {
     fn operands_iter(&self) -> impl Iterator<Item = &'a Token> {
         self.args()
             .iter()
-            .filter(|t| !t.is_operator && !t.is_flag() && !t.is_truncating_redirect_target)
+            .filter(|t| !t.is_operator && !t.is_flag() && !t.is_redirect_target())
     }
 
     fn operands(&self) -> Vec<&'a Token> {
@@ -761,7 +761,7 @@ fn download_target(info: &SegmentInfo<'_>) -> Option<String> {
         "curl" | "wget" | "invoke-webrequest" | "iwr" | "invoke-restmethod" | "irm" | "aria2c"
     ) {
         for token in args {
-            if token.is_truncating_redirect_target
+            if token.is_redirect_target()
                 && !matches!(
                     token.text.as_str(),
                     "/dev/null" | "/dev/stdout" | "NUL" | "nul"
@@ -931,7 +931,7 @@ fn clone_target(info: &SegmentInfo<'_>) -> Option<String> {
     let rest = &info.args()[index + 1..];
     let operands: Vec<&Token> = rest
         .iter()
-        .filter(|t| !t.is_operator && !t.is_flag() && !t.is_truncating_redirect_target)
+        .filter(|t| !t.is_operator && !t.is_flag() && !t.is_redirect_target())
         .collect();
     operands
         .iter()
@@ -949,7 +949,7 @@ fn first_subcommand(info: &SegmentInfo<'_>, value_flags: &[&str]) -> Option<(usi
     let mut i = 0;
     while i < args.len() {
         let token = &args[i];
-        if token.is_operator || token.is_truncating_redirect_target {
+        if token.is_operator || token.is_redirect_target() {
             i += 1;
             continue;
         }
@@ -1050,7 +1050,7 @@ fn check_key_access(
     // mention (a grep for a tool name in docs/), not an access.
     let pattern_index = if search {
         info.tokens.iter().enumerate().skip(1).find_map(|(i, t)| {
-            (!t.is_operator && !t.is_flag() && !t.is_truncating_redirect_target).then_some(i)
+            (!t.is_operator && !t.is_flag() && !t.is_redirect_target()).then_some(i)
         })
     } else {
         None

@@ -48,6 +48,9 @@ pub mod engagement_runtime;
 pub mod external_auth;
 pub mod failures;
 pub mod health;
+pub mod hunt_autonomy;
+#[cfg(test)]
+mod hunt_autonomy_depth_tests;
 pub mod hunt_strategy;
 pub mod memory_manager;
 pub mod metrics;

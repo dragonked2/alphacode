@@ -525,6 +525,13 @@ impl Agent {
     /// visible message count, so a later rewind can roll the plan back to
     /// the same point as the transcript.
     fn record_todo_state_snapshot(&mut self) {
+        // Stamp the file-checkpoint turn marker at the same point, so
+        // edits made by this turn carry the user message's index and
+        // /rewind can restore exactly the rewound turns' files.
+        crate::tool::code_intel::checkpoint::begin_turn(
+            &self.session.id,
+            self.session.rewind_target_count(),
+        );
         let Ok(state) = crate::todo::load_session_state(&self.session.id) else {
             return;
         };
@@ -907,6 +914,20 @@ impl Agent {
             self.todo_state_history.push((message_index, state));
         }
         self.session.truncate_messages(stored_len);
+        // Restore files edited by the rewound-away turns to their
+        // pre-turn bytes (checkpoints captured by the tool registry).
+        // The pre-restore bytes are kept for /rewind undo.
+        let file_report = crate::tool::code_intel::checkpoint::restore_to_message(
+            &self.session.id,
+            message_index,
+        );
+        if !file_report.is_empty() {
+            logging::info(&format!(
+                "Rewind file restore for session {}: {}",
+                self.session.id,
+                file_report.summary()
+            ));
+        }
         self.session.updated_at = chrono::Utc::now();
         self.provider_session_id = None;
         self.session.provider_session_id = None;
@@ -937,6 +958,15 @@ impl Agent {
             ));
         }
         self.todo_state_history = snapshot.todo_state_history;
+        // Put the files back alongside the transcript.
+        let file_report = crate::tool::code_intel::checkpoint::undo_last_restore(&self.session.id);
+        if !file_report.is_empty() {
+            logging::info(&format!(
+                "Rewind undo file restore for session {}: {}",
+                self.session.id,
+                file_report.summary()
+            ));
+        }
         self.provider_session_id = snapshot.provider_session_id;
         self.session.provider_session_id = snapshot.session_provider_session_id;
         self.session.updated_at = chrono::Utc::now();

@@ -1064,3 +1064,6 @@ mod session_search_tests {
         assert!(fenced.ends_with("\n````"));
     }
 }
+
+#[cfg(test)]
+mod depth_tests;

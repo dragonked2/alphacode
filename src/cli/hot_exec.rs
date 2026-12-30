@@ -452,7 +452,7 @@ pub fn check_for_updates() -> Option<bool> {
     let repo_dir = get_repo_dir()?;
 
     if claim_update_fetch_slot() {
-        let fetch = ProcessCommand::new("git")
+        let fetch = crate::alphacode_base::platform::helper_command("git")
             .args(["fetch", "-q"])
             .current_dir(&repo_dir)
             .output()
@@ -465,7 +465,7 @@ pub fn check_for_updates() -> Option<bool> {
     // When the fetch slot was claimed by another recent process, still answer
     // from the (fresh enough) local refs instead of skipping the check.
 
-    let behind = ProcessCommand::new("git")
+    let behind = crate::alphacode_base::platform::helper_command("git")
         .args(["rev-list", "--count", "HEAD..@{u}"])
         .current_dir(&repo_dir)
         .output()
@@ -487,7 +487,7 @@ pub fn check_for_updates() -> Option<bool> {
 /// `None` when the repo or upstream cannot be inspected.
 pub fn local_commits_ahead_of_upstream() -> Option<bool> {
     let repo_dir = get_repo_dir()?;
-    let ahead = ProcessCommand::new("git")
+    let ahead = crate::alphacode_base::platform::helper_command("git")
         .args(["rev-list", "--count", "@{u}..HEAD"])
         .current_dir(&repo_dir)
         .output()
@@ -511,7 +511,7 @@ pub fn run_auto_update() -> Result<()> {
     update::run_git_pull_ff_only(&repo_dir, true)?;
 
     crate::logging::info("Building updated source version...");
-    let build_output = ProcessCommand::new("cargo")
+    let build_output = crate::alphacode_base::platform::helper_command("cargo")
         .args(["build", "--release"])
         .current_dir(&repo_dir)
         .output()?;
@@ -532,7 +532,7 @@ pub fn run_auto_update() -> Result<()> {
         crate::logging::warn(&format!("auto-update install failed: {}", e));
     }
 
-    let hash = ProcessCommand::new("git")
+    let hash = crate::alphacode_base::platform::helper_command("git")
         .args(["rev-parse", "--short", "HEAD"])
         .current_dir(&repo_dir)
         .output()?;
@@ -645,7 +645,7 @@ pub fn run_update() -> Result<()> {
     update::run_git_pull_ff_only(&repo_dir, true)?;
 
     update::print_centered("Building...");
-    let build_status = ProcessCommand::new("cargo")
+    let build_status = crate::alphacode_base::platform::helper_command("cargo")
         .args(["build", "--release"])
         .current_dir(&repo_dir)
         .status()?;
@@ -705,7 +705,7 @@ fn reload_server_after_update(reason: &str) {
         return;
     };
 
-    let output = ProcessCommand::new(&exe)
+    let output = crate::alphacode_base::platform::helper_command(&exe)
         .args(["--no-update", "server", "reload", "--force"])
         .output();
     match output {

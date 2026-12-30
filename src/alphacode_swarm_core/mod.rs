@@ -549,24 +549,23 @@ pub fn normalize_completion_report(report: Option<String>) -> Option<String> {
         return Some(collapsed);
     }
 
-    // Step 2: Try to cut at a sentence boundary for cleaner truncation.
-    let mut cut = MAX_SWARM_COMPLETION_REPORT_CHARS.saturating_sub(80);
-    while cut > 0 && !collapsed.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    // Prefer cutting at the last sentence-ending punctuation within budget.
-    if let Some(end) = collapsed[..cut].rfind(['.', '!', '?']) {
-        if end > cut / 2 {
-            cut = end + 1;
-        }
-    } else if let Some(space) = collapsed[..cut].rfind(' ')
-        && space > cut / 2
-    {
-        cut = space;
-    }
-
+    // Step 2: Try to cut at a sentence/word boundary for cleaner truncation.
     let suffix = "\n\n[Report truncated by alphacode before delivery.]";
-    let mut truncated: String = collapsed.chars().take(cut).collect();
+    let max_body_chars = MAX_SWARM_COMPLETION_REPORT_CHARS.saturating_sub(suffix.chars().count());
+    let mut truncated: String = collapsed.chars().take(max_body_chars).collect();
+    if let Some(space) = truncated.rfind(' ')
+        && space > truncated.len() / 2
+    {
+        truncated.truncate(space);
+    }
+    if let Some(end) = truncated.rfind(['.', '!', '?'])
+        && end > truncated.len() / 2
+    {
+        truncated.truncate(end + 1);
+    }
+    while !truncated.is_char_boundary(truncated.len()) {
+        truncated.pop();
+    }
     truncated.push_str(suffix);
     Some(truncated)
 }
@@ -935,3 +934,6 @@ mod tests {
         assert_eq!(derive_swarm_task_label("###"), None);
     }
 }
+
+#[cfg(test)]
+mod depth_tests;

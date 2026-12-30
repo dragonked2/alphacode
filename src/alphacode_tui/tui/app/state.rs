@@ -58,6 +58,11 @@ pub struct App {
     /// `cursor_pos` is the moving end, the anchor is where the selection
     /// started. An anchor equal to the cursor means "no selection".
     pub(super) input_selection_anchor: Option<usize>,
+    /// Vim modal-editing state for the composer, present only while
+    /// `display.vim_mode` is on (see input/vim_composer.rs).
+    pub(super) vim_composer: Option<crate::alphacode_platform::themes_accessibility::VimState>,
+    /// Vim yank/delete register (`yy`/`dd`/`x` -> `p`).
+    pub(super) vim_yank: String,
     pub(super) scroll_offset: usize,
     /// Pauses auto-scroll when user scrolls up during streaming
     pub(super) auto_scroll_paused: bool,
@@ -627,6 +632,11 @@ pub struct App {
     pub(super) model_picker_load_request_id: u64,
     // Pending model switch from picker (for remote mode async processing)
     pub(super) pending_model_switch: Option<String>,
+    // Dispatch policy (`/mode`, custom-agent restriction) staged for
+    // the daemon in remote mode; drained before the next turn is sent
+    // so the daemon enforces it in tool dispatch.
+    pub(super) pending_dispatch_policy:
+        Option<super::commands_extensibility::PendingDispatchPolicy>,
     pub(super) pending_route_selection: Option<crate::provider::RouteSelection>,
     // Reasoning-effort variant chosen together with a model in the picker
     // (e.g. "gpt-5.5 (high)"), staged for remote mode alongside the model
@@ -916,4 +926,6 @@ pub struct App {
     pub(super) persisted_prompt_history: Option<Vec<String>>,
     /// Transcript positions used by the composer's history completion.
     pub(super) prompt_completion_index: RefCell<Option<prompt_history::PromptCompletionIndex>>,
+    /// Per-session composer draft persistence sync state; see `draft_store.rs`.
+    pub(super) draft_sync: draft_store::DraftSyncState,
 }

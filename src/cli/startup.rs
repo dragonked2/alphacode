@@ -11,6 +11,20 @@ use super::{
     commands, dispatch, doctor, hot_exec, output, terminal,
 };
 
+/// Whether a working directory is inside Cargo build output
+/// (`.../target/debug` or `.../target/release`, or deeper). Sessions started
+/// there resolve relative paths inside the build tree, which produced a
+/// steady stream of "src/cli/... not found" failures in session evidence.
+pub fn cwd_inside_build_output(path: &std::path::Path) -> bool {
+    let components: Vec<String> = path
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .collect();
+    components
+        .windows(2)
+        .any(|pair| pair[0] == "target" && matches!(pair[1].as_str(), "debug" | "release"))
+}
+
 fn sync_output_style_from_config() {
     crate::output_style::set_emoji_enabled(crate::config::config().display.emoji);
 }
@@ -247,6 +261,42 @@ pub async fn run() -> Result<()> {
         "alphacode-config-prewarm",
         crate::config::prewarm_config_cache,
     );
+    // Provider model catalog: refresh in the background when the
+    // cached copy is past its TTL. Bounded (the sync itself times
+    // out), non-blocking, and silent on failure — the stale cache
+    // stays authoritative and startup never waits on the network.
+    // `ALPHACODE_DISABLE_CATALOG_REFRESH=1` opts out;
+    // `ALPHACODE_CATALOG_URL` repoints the endpoint.
+    spawn_background_thread("alphacode-catalog-sync", || {
+        if std::env::var_os("ALPHACODE_DISABLE_CATALOG_REFRESH")
+            .is_some_and(|value| !value.is_empty() && value != "0")
+        {
+            return;
+        }
+        let Ok(home) = storage::alphacode_dir() else {
+            return;
+        };
+        let url = std::env::var("ALPHACODE_CATALOG_URL")
+            .ok()
+            .filter(|url| !url.trim().is_empty())
+            .unwrap_or_else(|| crate::alphacode_platform::catalog::CATALOG_URL.to_string());
+        match crate::alphacode_platform::catalog::sync_catalog_if_stale(&home, &url) {
+            Some(crate::alphacode_platform::catalog::SyncOutcome::Updated {
+                providers,
+                models,
+            }) => {
+                logging::info(&format!(
+                    "model catalog synced: {providers} providers, {models} models"
+                ));
+            }
+            Some(crate::alphacode_platform::catalog::SyncOutcome::FailedKeepingCache { error }) => {
+                logging::warn(&format!(
+                    "model catalog sync failed, keeping cache: {error}"
+                ));
+            }
+            Some(crate::alphacode_platform::catalog::SyncOutcome::NotModified) | None => {}
+        }
+    });
     logging::info("alphacode starting");
 
     // Wire config-reload reactions without making config depend on auth/bus:
@@ -348,6 +398,17 @@ pub async fn run() -> Result<()> {
             cwd.display()
         ));
         eprintln!("Warning: working in OneDrive can slow builds and file operations.");
+    }
+    if let Ok(cwd) = std::env::current_dir()
+        && cwd_inside_build_output(&cwd)
+    {
+        crate::logging::warn(&format!(
+            "Current working directory is inside Cargo build output ({}); relative paths will resolve inside target/, not the project root.",
+            cwd.display()
+        ));
+        eprintln!(
+            "Warning: working directory is inside target/ build output; relative paths resolve there, not at the project root. cd to the project root first."
+        );
     }
 
     // Initialize the month-of-uptime health monitor: register core
@@ -985,6 +1046,23 @@ mod tests {
 
     fn parse_args(argv: &[&str]) -> Args {
         Args::parse_from(argv)
+    }
+
+    #[test]
+    fn cwd_inside_build_output_detects_target_dirs() {
+        use std::path::Path;
+        assert!(cwd_inside_build_output(Path::new(
+            "/home/u/alphacode/target/release"
+        )));
+        #[cfg(windows)]
+        assert!(cwd_inside_build_output(Path::new(
+            "C:\\Users\\u\\alphacode\\target\\debug\\deps"
+        )));
+        assert!(!cwd_inside_build_output(Path::new("/home/u/alphacode")));
+        assert!(!cwd_inside_build_output(Path::new("/home/u/target")));
+        assert!(!cwd_inside_build_output(Path::new(
+            "/home/u/release/target"
+        )));
     }
 
     #[test]

@@ -1076,14 +1076,24 @@ fn post_payload(payload: serde_json::Value, timeout: Duration) -> bool {
                     "telemetry endpoint permanently rejected payload with HTTP {status}; suppressing telemetry delivery for this process"
                 ));
             } else {
-                logging::warn(&format!(
-                    "telemetry endpoint temporarily rejected payload with HTTP {status}"
-                ));
+                logging::warn_throttled_with_interval(
+                    "telemetry-temporary-reject",
+                    std::time::Duration::from_secs(300),
+                    || {
+                        format!(
+                            "telemetry endpoint temporarily rejected payload with HTTP {status}"
+                        )
+                    },
+                );
             }
             false
         }
         Err(err) => {
-            logging::warn(&format!("telemetry payload send failed: {err}"));
+            logging::warn_throttled_with_interval(
+                "telemetry-send-failed",
+                std::time::Duration::from_secs(300),
+                || format!("telemetry payload send failed: {err}"),
+            );
             false
         }
     }
