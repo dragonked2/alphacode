@@ -89,9 +89,49 @@ pub(crate) fn checkpoint_paths(session_id: &str, paths: &[PathBuf]) {
     // the bytes cannot change between read and insert for this session.
     let mut snapshots: Vec<(PathBuf, FileSnapshot)> = Vec::new();
     for path in paths {
-        let meta = std::fs::metadata(path).or_else(|_| std::fs::metadata(path));
+        let mut meta = std::fs::metadata(path).ok();
+        for _ in 0..4 {
+            match &meta {
+                Some(_) => break,
+                None => {
+                    // Distinguish not-found (stable) from transient FS errors.
+                    match std::fs::metadata(path) {
+                        Ok(m) => {
+                            meta = Some(m);
+                            break;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            meta = None;
+                            // Will be handled below as not-found.
+                            // Mark with a sentinel by storing None and checking error again.
+                        }
+                        Err(_) => {
+                            std::thread::sleep(std::time::Duration::from_millis(25));
+                        }
+                    }
+                }
+            }
+        }
+        // If still no meta, do one final classification.
+        let meta = match meta {
+            Some(m) => Some(m),
+            None => match std::fs::metadata(path) {
+                Ok(m) => Some(m),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    snapshots.push((
+                        path.clone(),
+                        FileSnapshot {
+                            bytes: None,
+                            skipped_oversized: false,
+                        },
+                    ));
+                    continue;
+                }
+                Err(_) => None,
+            },
+        };
         match meta {
-            Ok(meta) if meta.is_file() && meta.len() > MAX_FILE_BYTES => {
+            Some(meta) if meta.is_file() && meta.len() > MAX_FILE_BYTES => {
                 snapshots.push((
                     path.clone(),
                     FileSnapshot {
@@ -100,9 +140,9 @@ pub(crate) fn checkpoint_paths(session_id: &str, paths: &[PathBuf]) {
                     },
                 ));
             }
-            Ok(meta) if meta.is_file() => {
+            Some(meta) if meta.is_file() => {
                 let mut bytes = std::fs::read(path).ok();
-                for _ in 0..4 {
+                for _ in 0..6 {
                     if bytes.is_some() {
                         break;
                     }
@@ -119,17 +159,8 @@ pub(crate) fn checkpoint_paths(session_id: &str, paths: &[PathBuf]) {
                     ));
                 }
             }
-            Ok(_) => {} // directory etc.: not an editable file snapshot
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                snapshots.push((
-                    path.clone(),
-                    FileSnapshot {
-                        bytes: None,
-                        skipped_oversized: false,
-                    },
-                ));
-            }
-            Err(_) => {}
+            Some(_) => {} // directory etc.: not an editable file snapshot
+            None => {}
         }
     }
     if snapshots.is_empty() {
