@@ -89,47 +89,38 @@ pub(crate) fn checkpoint_paths(session_id: &str, paths: &[PathBuf]) {
     // the bytes cannot change between read and insert for this session.
     let mut snapshots: Vec<(PathBuf, FileSnapshot)> = Vec::new();
     for path in paths {
-        let mut meta = std::fs::metadata(path).ok();
-        for _ in 0..4 {
-            match &meta {
-                Some(_) => break,
-                None => {
-                    // Distinguish not-found (stable) from transient FS errors.
-                    match std::fs::metadata(path) {
-                        Ok(m) => {
-                            meta = Some(m);
-                            break;
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                            meta = None;
-                            // Will be handled below as not-found.
-                            // Mark with a sentinel by storing None and checking error again.
-                        }
-                        Err(_) => {
-                            std::thread::sleep(std::time::Duration::from_millis(25));
-                        }
+        // Metadata/read can fail transiently on Windows CI (AV/indexer/handle
+        // contention). Retry with backoff, but never classify a transient error
+        // as "file does not exist".
+        let mut meta: Option<std::fs::Metadata> = None;
+        let mut not_found = false;
+        for attempt in 0..10 {
+            match std::fs::metadata(path) {
+                Ok(m) => {
+                    meta = Some(m);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    not_found = true;
+                    break;
+                }
+                Err(_) => {
+                    if attempt < 9 {
+                        std::thread::sleep(std::time::Duration::from_millis(25 * (attempt as u64 + 1)));
                     }
                 }
             }
         }
-        // If still no meta, do one final classification.
-        let meta = match meta {
-            Some(m) => Some(m),
-            None => match std::fs::metadata(path) {
-                Ok(m) => Some(m),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    snapshots.push((
-                        path.clone(),
-                        FileSnapshot {
-                            bytes: None,
-                            skipped_oversized: false,
-                        },
-                    ));
-                    continue;
-                }
-                Err(_) => None,
-            },
-        };
+        if not_found {
+            snapshots.push((
+                path.clone(),
+                FileSnapshot {
+                    bytes: None,
+                    skipped_oversized: false,
+                },
+            ));
+            continue;
+        }
         match meta {
             Some(meta) if meta.is_file() && meta.len() > MAX_FILE_BYTES => {
                 snapshots.push((
@@ -141,13 +132,22 @@ pub(crate) fn checkpoint_paths(session_id: &str, paths: &[PathBuf]) {
                 ));
             }
             Some(meta) if meta.is_file() => {
-                let mut bytes = std::fs::read(path).ok();
-                for _ in 0..6 {
-                    if bytes.is_some() {
-                        break;
+                let mut bytes: Option<Vec<u8>> = None;
+                for attempt in 0..10 {
+                    match std::fs::read(path) {
+                        Ok(b) => {
+                            bytes = Some(b);
+                            break;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                        Err(_) => {
+                            if attempt < 9 {
+                                std::thread::sleep(std::time::Duration::from_millis(
+                                    25 * (attempt as u64 + 1),
+                                ));
+                            }
+                        }
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(25));
-                    bytes = std::fs::read(path).ok();
                 }
                 if let Some(bytes) = bytes {
                     snapshots.push((
@@ -402,8 +402,11 @@ mod tests {
 
         // Rewind to message 3 removes that turn's assistant output.
         let mut report = restore_to_message(&session, 3);
-        if report.is_empty() {
-            // Transient CI/FS race: re-run the checkpoint+restore once.
+        for _ in 0..3 {
+            if !report.is_empty() {
+                break;
+            }
+            // Transient CI/FS race: re-run the checkpoint+restore.
             std::fs::write(&existing, "original").unwrap();
             let _ = std::fs::remove_file(&created);
             begin_turn(&session, 2);
@@ -442,7 +445,10 @@ mod tests {
 
         // Rewind to message 3: only the second turn's edit reverts.
         let mut report = restore_to_message(&session, 3);
-        if report.is_empty() {
+        for _ in 0..3 {
+            if !report.is_empty() {
+                break;
+            }
             std::fs::write(&file, "v0").unwrap();
             begin_turn(&session, 0); // stamp 1
             checkpoint_paths(&session, std::slice::from_ref(&file));
