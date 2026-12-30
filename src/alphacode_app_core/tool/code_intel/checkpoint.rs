@@ -106,7 +106,9 @@ pub(crate) fn checkpoint_paths(session_id: &str, paths: &[PathBuf]) {
                 }
                 Err(_) => {
                     if attempt < 9 {
-                        std::thread::sleep(std::time::Duration::from_millis(25 * (attempt as u64 + 1)));
+                        std::thread::sleep(std::time::Duration::from_millis(
+                            25 * (attempt as u64 + 1),
+                        ));
                     }
                 }
             }
