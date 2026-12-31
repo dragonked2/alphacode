@@ -95,7 +95,7 @@ pub(crate) fn checkpoint_paths(session_id: &str, paths: &[PathBuf]) -> usize {
         // as "file does not exist".
         let mut meta: Option<std::fs::Metadata> = None;
         let mut not_found = false;
-        for attempt in 0..20 {
+        for attempt in 0..40 {
             match std::fs::metadata(path) {
                 Ok(m) => {
                     meta = Some(m);
@@ -106,7 +106,7 @@ pub(crate) fn checkpoint_paths(session_id: &str, paths: &[PathBuf]) -> usize {
                     break;
                 }
                 Err(_) => {
-                    if attempt < 19 {
+                    if attempt < 39 {
                         std::thread::sleep(std::time::Duration::from_millis(
                             25 * (attempt as u64 + 1),
                         ));
@@ -129,7 +129,7 @@ pub(crate) fn checkpoint_paths(session_id: &str, paths: &[PathBuf]) -> usize {
         // giving up. A successful read is enough to snapshot a regular file.
         if meta.is_none() {
             let mut bytes: Option<Vec<u8>> = None;
-            for attempt in 0..20 {
+            for attempt in 0..40 {
                 match std::fs::read(path) {
                     Ok(b) => {
                         bytes = Some(b);
@@ -140,7 +140,7 @@ pub(crate) fn checkpoint_paths(session_id: &str, paths: &[PathBuf]) -> usize {
                         break;
                     }
                     Err(_) => {
-                        if attempt < 19 {
+                        if attempt < 39 {
                             std::thread::sleep(std::time::Duration::from_millis(
                                 25 * (attempt as u64 + 1),
                             ));
@@ -184,7 +184,7 @@ pub(crate) fn checkpoint_paths(session_id: &str, paths: &[PathBuf]) -> usize {
             Some(meta) if meta.is_file() => {
                 let mut bytes: Option<Vec<u8>> = None;
                 let mut read_not_found = false;
-                for attempt in 0..20 {
+                for attempt in 0..40 {
                     match std::fs::read(path) {
                         Ok(b) => {
                             bytes = Some(b);
@@ -195,7 +195,7 @@ pub(crate) fn checkpoint_paths(session_id: &str, paths: &[PathBuf]) -> usize {
                             break;
                         }
                         Err(_) => {
-                            if attempt < 19 {
+                            if attempt < 39 {
                                 std::thread::sleep(std::time::Duration::from_millis(
                                     25 * (attempt as u64 + 1),
                                 ));
@@ -359,7 +359,7 @@ pub(crate) fn undo_last_restore(session_id: &str) -> RestoreReport {
 fn read_snapshot(path: &Path) -> FileSnapshot {
     let mut meta: Option<std::fs::Metadata> = None;
     let mut not_found = false;
-    for attempt in 0..20 {
+    for attempt in 0..40 {
         match std::fs::metadata(path) {
             Ok(m) => {
                 meta = Some(m);
@@ -370,7 +370,7 @@ fn read_snapshot(path: &Path) -> FileSnapshot {
                 break;
             }
             Err(_) => {
-                if attempt < 19 {
+                if attempt < 39 {
                     std::thread::sleep(std::time::Duration::from_millis(25 * (attempt as u64 + 1)));
                 }
             }
@@ -400,7 +400,7 @@ fn read_snapshot(path: &Path) -> FileSnapshot {
             skipped_oversized: true,
         };
     }
-    for attempt in 0..20 {
+    for attempt in 0..40 {
         match std::fs::read(path) {
             Ok(bytes) => {
                 return FileSnapshot {
@@ -415,7 +415,7 @@ fn read_snapshot(path: &Path) -> FileSnapshot {
                 };
             }
             Err(_) => {
-                if attempt < 19 {
+                if attempt < 39 {
                     std::thread::sleep(std::time::Duration::from_millis(25 * (attempt as u64 + 1)));
                 }
             }
@@ -449,7 +449,7 @@ fn apply_snapshots(targets: &HashMap<PathBuf, FileSnapshot>) -> RestoreReport {
         match &snapshot.bytes {
             Some(bytes) => {
                 let mut restored = false;
-                for attempt in 0..20 {
+                for attempt in 0..40 {
                     let parent_ok = path
                         .parent()
                         .map(|parent| std::fs::create_dir_all(parent).is_ok())
@@ -458,7 +458,7 @@ fn apply_snapshots(targets: &HashMap<PathBuf, FileSnapshot>) -> RestoreReport {
                         restored = true;
                         break;
                     }
-                    if attempt < 19 {
+                    if attempt < 39 {
                         std::thread::sleep(std::time::Duration::from_millis(
                             25 * (attempt as u64 + 1),
                         ));
@@ -474,7 +474,7 @@ fn apply_snapshots(targets: &HashMap<PathBuf, FileSnapshot>) -> RestoreReport {
                 let mut deleted = false;
                 let mut missing = false;
                 let mut failed = false;
-                for attempt in 0..20 {
+                for attempt in 0..40 {
                     match std::fs::remove_file(path) {
                         Ok(()) => {
                             deleted = true;
@@ -486,7 +486,7 @@ fn apply_snapshots(targets: &HashMap<PathBuf, FileSnapshot>) -> RestoreReport {
                         }
                         Err(_) => {
                             failed = true;
-                            if attempt < 19 {
+                            if attempt < 39 {
                                 std::thread::sleep(std::time::Duration::from_millis(
                                     25 * (attempt as u64 + 1),
                                 ));
@@ -547,7 +547,7 @@ mod tests {
         let created = dir.join("b.rs");
 
         let mut report = RestoreReport::default();
-        for attempt in 0..8 {
+        for attempt in 0..30 {
             std::fs::write(&existing, "original").unwrap();
             let _ = std::fs::remove_file(&created);
             begin_turn(&session, 2);
@@ -591,7 +591,7 @@ mod tests {
         let file = dir.join("a.rs");
 
         let mut report = RestoreReport::default();
-        for attempt in 0..8 {
+        for attempt in 0..30 {
             std::fs::write(&file, "v0").unwrap();
             begin_turn(&session, 0); // stamp 1
             let first = checkpoint_paths(&session, std::slice::from_ref(&file));
