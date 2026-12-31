@@ -162,7 +162,7 @@ imap = { version = "3.0.0-alpha.15", default-features = true, optional = true }
 # Patch-level floor (0.11.22), not a bare "0.11": deliberate, like rand
 # above — bump it as its own change.
 lettre = { version = "0.11.22", default-features = false, features = ["tokio1-rustls-tls", "smtp-transport", "builder"], optional = true }
-mail-parser = { version = "0.9", optional = true }
+mail-parser = { version = "0.11", optional = true }
 
 # Embeddings (optional)
 tokenizers = { version = "0.21", default-features = false, features = ["onig"], optional = true }
