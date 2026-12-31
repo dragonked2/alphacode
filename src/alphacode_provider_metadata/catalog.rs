@@ -729,21 +729,40 @@ pub const MARTLLM_PROFILE: OpenAiCompatibleProfile = OpenAiCompatibleProfile {
     requires_api_key: true,
 };
 
-/// Anubis Router — OpenAI-compatible gateway to models from many labs,
-/// including uncensored open-weight ones. `GET /v1/models` needs the key and
-/// lists ids only.
-pub const ANUBISROUTER_PROFILE: OpenAiCompatibleProfile = OpenAiCompatibleProfile {
-    id: "anubisrouter",
-    display_name: "Anubis Router",
-    api_base: "https://api.anubisrouter.com/v1",
-    api_key_env: "ANUBIS_ROUTER_API_KEY",
-    env_file: "anubisrouter.env",
-    setup_url: "https://anubisrouter.com/console/keys",
-    default_model: Some("deepseek/deepseek-v4.1-flash"),
+/// TrustedRouter — OpenAI-compatible gateway to models from many vendors.
+pub const TRUSTEDROUTER_PROFILE: OpenAiCompatibleProfile = OpenAiCompatibleProfile {
+    id: "trustedrouter",
+    display_name: "TrustedRouter",
+    // OpenAI-compatible Chat Completions at /v1/chat/completions with
+    // `Authorization: Bearer <key>`; GET /v1/models is public and lists every
+    // model with its context length and price.
+    api_base: "https://api.trustedrouter.com/v1",
+    api_key_env: "TRUSTEDROUTER_API_KEY",
+    env_file: "trustedrouter.env",
+    setup_url: "https://trustedrouter.com/console/api-keys?utm_source=alphacode",
+    default_model: Some("deepseek/deepseek-v4-flash"),
     requires_api_key: true,
 };
 
-pub(crate) const OPENAI_COMPAT_PROFILES: [OpenAiCompatibleProfile; 54] = [
+/// AI API (aiapi.network) — hosted OpenAI-compatible API with models from
+/// several labs.
+pub const AIAPI_NETWORK_PROFILE: OpenAiCompatibleProfile = OpenAiCompatibleProfile {
+    id: "aiapi-network",
+    display_name: "AI API (aiapi.network)",
+    // OpenAI-compatible Chat Completions at /v1/chat/completions with
+    // `Authorization: Bearer <key>`. GET /v1/models needs the key and marks
+    // each row with a `type`, because it also lists media and embedding models.
+    api_base: "https://api.aiapi.network/v1",
+    // Not the shorter `AI_API_KEY`: a key set for another service under that
+    // generic name must never be sent to this endpoint.
+    api_key_env: "AIAPI_NETWORK_API_KEY",
+    env_file: "aiapi-network.env",
+    setup_url: "https://aiapi.network/keys",
+    default_model: Some("deepseek-v4.1-flash"),
+    requires_api_key: true,
+};
+
+pub(crate) const OPENAI_COMPAT_PROFILES: [OpenAiCompatibleProfile; 55] = [
     GMICLOUD_PROFILE,
     OPENCODE_PROFILE,
     OPENCODE_GO_PROFILE,
@@ -797,7 +816,8 @@ pub(crate) const OPENAI_COMPAT_PROFILES: [OpenAiCompatibleProfile; 54] = [
     UNCENSORED_PROFILE,
     SCROKROAD_PROFILE,
     MARTLLM_PROFILE,
-    ANUBISROUTER_PROFILE,
+    TRUSTEDROUTER_PROFILE,
+    AIAPI_NETWORK_PROFILE,
 ];
 
 #[path = "catalog/login_catalog.rs"]
@@ -805,12 +825,12 @@ mod login_catalog;
 pub use login_catalog::AGENTROUTER_ANTHROPIC_LOGIN_PROVIDER;
 pub use login_catalog::AGENTROUTER_LOGIN_PROVIDER;
 pub use login_catalog::AI302_LOGIN_PROVIDER;
+pub use login_catalog::AIAPI_NETWORK_LOGIN_PROVIDER;
 pub use login_catalog::ALIBABA_CODING_PLAN_LOGIN_PROVIDER;
 pub use login_catalog::ALPHACLOUD_LOGIN_PROVIDER;
 pub use login_catalog::ALPHACODE_LOGIN_PROVIDER;
 pub use login_catalog::ANTHROPIC_API_LOGIN_PROVIDER;
 pub use login_catalog::ANTIGRAVITY_LOGIN_PROVIDER;
-pub use login_catalog::ANUBISROUTER_LOGIN_PROVIDER;
 pub use login_catalog::ATRIA_LOGIN_PROVIDER;
 pub use login_catalog::AUTO_IMPORT_LOGIN_PROVIDER;
 pub use login_catalog::AZURE_LOGIN_PROVIDER;
@@ -864,6 +884,7 @@ pub use login_catalog::STACKIT_LOGIN_PROVIDER;
 pub use login_catalog::TOGETHER_AI_LOGIN_PROVIDER;
 pub use login_catalog::TOKENHARBOR_LOGIN_PROVIDER;
 pub use login_catalog::TOKENROUTER_LOGIN_PROVIDER;
+pub use login_catalog::TRUSTEDROUTER_LOGIN_PROVIDER;
 pub use login_catalog::UNCENSORED_LOGIN_PROVIDER;
 pub use login_catalog::UNIKEY_LOGIN_PROVIDER;
 pub use login_catalog::UNOROUTER_LOGIN_PROVIDER;

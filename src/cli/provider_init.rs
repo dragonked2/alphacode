@@ -146,6 +146,8 @@ pub enum ProviderChoice {
         alias = "orcarouter-oauth"
     )]
     OrcarouterOauth,
+    #[value(alias = "aiapi.network")]
+    AiapiNetwork,
     #[value(alias = "compat", alias = "custom")]
     OpenaiCompatible,
     Cursor,
@@ -220,6 +222,7 @@ impl ProviderChoice {
             Self::Unikey => "unikey",
             Self::Orcarouter => "orcarouter",
             Self::OrcarouterOauth => "orcarouter-oauth",
+            Self::AiapiNetwork => "aiapi-network",
             Self::OpenaiCompatible => "openai-compatible",
             Self::Cursor => "cursor",
             Self::Copilot => "copilot",
@@ -445,6 +448,10 @@ const PROVIDER_CHOICE_LOGIN_PROVIDERS: &[(ProviderChoice, LoginProviderDescripto
     (
         ProviderChoice::OrcarouterOauth,
         crate::provider_catalog::ORCAROUTER_OAUTH_LOGIN_PROVIDER,
+    ),
+    (
+        ProviderChoice::AiapiNetwork,
+        crate::provider_catalog::AIAPI_NETWORK_LOGIN_PROVIDER,
     ),
     (
         ProviderChoice::OpenaiCompatible,
@@ -981,6 +988,7 @@ async fn init_provider_with_options(
         | ProviderChoice::Unikey
         | ProviderChoice::Orcarouter
         | ProviderChoice::OrcarouterOauth
+        | ProviderChoice::AiapiNetwork
         | ProviderChoice::OpenaiCompatible => {
             disable_subscription_runtime_mode();
             let profile = profile_for_choice(choice)

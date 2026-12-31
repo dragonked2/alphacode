@@ -902,21 +902,35 @@ pub const MARTLLM_LOGIN_PROVIDER: LoginProviderDescriptor = LoginProviderDescrip
     order: LoginProviderSurfaceOrder::new(Some(50), Some(50), Some(50), Some(50), Some(50)),
 };
 
-/// API-key login for the Anubis Router OpenAI-compatible profile.
-pub const ANUBISROUTER_LOGIN_PROVIDER: LoginProviderDescriptor = LoginProviderDescriptor {
-    id: "anubisrouter",
-    display_name: "Anubis Router",
+/// API-key login for the TrustedRouter OpenAI-compatible profile.
+pub const TRUSTEDROUTER_LOGIN_PROVIDER: LoginProviderDescriptor = LoginProviderDescriptor {
+    id: "trustedrouter",
+    display_name: "TrustedRouter",
     auth_kind: LoginProviderAuthKind::ApiKey,
     auth_state_key: LoginProviderAuthStateKey::OpenRouterLike,
-    auth_status_method: "Anubis Router API key",
-    aliases: &["anubis-router", "anubisrouter.com"],
-    menu_detail: "API key, prepaid models from many labs and uncensored ones",
+    auth_status_method: "TrustedRouter API key",
+    aliases: &["trustedrouter.com", "trusted-router"],
+    menu_detail: "TrustedRouter API key",
     recommended: false,
-    target: LoginProviderTarget::OpenAiCompatible(ANUBISROUTER_PROFILE),
+    target: LoginProviderTarget::OpenAiCompatible(TRUSTEDROUTER_PROFILE),
     order: LoginProviderSurfaceOrder::new(Some(51), Some(51), Some(51), Some(51), Some(51)),
 };
 
-pub(crate) const LOGIN_PROVIDERS: [LoginProviderDescriptor; 68] = [
+/// API-key login for the AI API (aiapi.network) OpenAI-compatible profile.
+pub const AIAPI_NETWORK_LOGIN_PROVIDER: LoginProviderDescriptor = LoginProviderDescriptor {
+    id: "aiapi-network",
+    display_name: "AI API (aiapi.network)",
+    auth_kind: LoginProviderAuthKind::ApiKey,
+    auth_state_key: LoginProviderAuthStateKey::OpenRouterLike,
+    auth_status_method: "AI API (aiapi.network) API key",
+    aliases: &["aiapi.network"],
+    menu_detail: "AI API (aiapi.network) API key",
+    recommended: false,
+    target: LoginProviderTarget::OpenAiCompatible(AIAPI_NETWORK_PROFILE),
+    order: LoginProviderSurfaceOrder::new(Some(52), Some(52), Some(52), Some(52), Some(52)),
+};
+
+pub(crate) const LOGIN_PROVIDERS: [LoginProviderDescriptor; 69] = [
     AUTO_IMPORT_LOGIN_PROVIDER,
     CLAUDE_LOGIN_PROVIDER,
     ALPHACLOUD_LOGIN_PROVIDER,
@@ -984,5 +998,6 @@ pub(crate) const LOGIN_PROVIDERS: [LoginProviderDescriptor; 68] = [
     UNCENSORED_LOGIN_PROVIDER,
     SCROKROAD_LOGIN_PROVIDER,
     MARTLLM_LOGIN_PROVIDER,
-    ANUBISROUTER_LOGIN_PROVIDER,
+    TRUSTEDROUTER_LOGIN_PROVIDER,
+    AIAPI_NETWORK_LOGIN_PROVIDER,
 ];

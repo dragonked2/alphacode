@@ -655,9 +655,9 @@ pub fn openai_compatible_profile_static_models(profile: OpenAiCompatibleProfile)
             push("gpt-oss-120b");
             push("zai-glm-4.7");
         }
-        // Scrokroad's and Anubis Router's `/models` need the key, so keep the
-        // default selectable before the first refresh.
-        "musecode" | "scrokroad" | "anubisrouter" => {
+        // Scrokroad's and AI API's `/models` need the key, so keep the default
+        // selectable before the first refresh.
+        "musecode" | "scrokroad" | "aiapi-network" => {
             if let Some(model) = profile.default_model {
                 push(model);
             }
@@ -928,6 +928,14 @@ pub fn openai_compatible_profile_model_supports_chat(profile_id: &str, model: &s
     if profile_id.eq_ignore_ascii_case(crate::alphacode_provider_metadata::ORCAROUTER_PROFILE.id) {
         return orcarouter_model_supports_chat(model);
     }
+    if profile_id.eq_ignore_ascii_case(AIAPI_NETWORK_PROFILE.id) {
+        // The catalog also lists image, video, audio and embedding models and
+        // says so in `type`. A model without a cached row stays selectable.
+        return cached_profile_model_info(profile_id, model).is_none_or(|info| {
+            info.endpoint_capabilities.is_empty()
+                || info.endpoint_capabilities.iter().any(|kind| kind == "text")
+        });
+    }
     if profile_id.eq_ignore_ascii_case(MUSECODE_PROFILE.id) {
         // Meta's /models response also includes these families, but their
         // tasks use image, transcription, or segmentation endpoints.
@@ -968,17 +976,6 @@ pub fn openai_compatible_profile_context_limit(profile_id: &str, model: &str) ->
         "deepseek" if model.starts_with("deepseek-v4-") => Some(1_000_000),
         // Atria Dawn Preview advertises a 256K context window.
         "atria" => Some(256_000),
-        // Anubis Router's `/models` has no context sizes, and it serves these
-        // models with smaller windows than the family defaults below.
-        "anubisrouter"
-            if matches!(
-                model.as_str(),
-                "deepseek/deepseek-v4.1-flash" | "deepseek/deepseek-v4-pro"
-            ) =>
-        {
-            Some(512_000)
-        }
-        "anubisrouter" if model == "moonshotai/kimi-k3" => Some(256_000),
         "musecode"
             if matches!(
                 model.as_str(),

@@ -631,6 +631,28 @@ mod tests {
     }
 
     #[test]
+    fn aiapi_network_profile_uses_aiapi_network_chat_api() {
+        assert_eq!(
+            AIAPI_NETWORK_PROFILE.api_base,
+            "https://api.aiapi.network/v1"
+        );
+        assert_eq!(AIAPI_NETWORK_PROFILE.api_key_env, "AIAPI_NETWORK_API_KEY");
+        assert_eq!(
+            AIAPI_NETWORK_PROFILE.default_model,
+            Some("deepseek-v4.1-flash")
+        );
+        const { assert!(AIAPI_NETWORK_PROFILE.requires_api_key) };
+
+        for provider in ["aiapi-network", "aiapi.network", "AI API (aiapi.network)"] {
+            assert!(matches!(
+                resolve_login_provider_loose(provider).map(|descriptor| descriptor.target),
+                Some(LoginProviderTarget::OpenAiCompatible(profile))
+                    if profile.id == "aiapi-network"
+            ));
+        }
+    }
+
+    #[test]
     fn cerebras_profile_uses_official_openai_compatible_configuration() {
         assert_eq!(CEREBRAS_PROFILE.id, "cerebras");
         assert_eq!(CEREBRAS_PROFILE.display_name, "Cerebras");

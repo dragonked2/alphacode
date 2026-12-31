@@ -504,6 +504,54 @@ fn orcarouter_endpoint_capabilities_gate_chat_models() {
 }
 
 #[test]
+fn aiapi_network_offers_only_text_models_for_chat() {
+    use crate::alphacode_provider_openrouter::ModelInfo;
+    use crate::provider_catalog::openai_compatible_profile_model_supports_chat;
+
+    let _home = OrcaCatalogHome::new();
+    let profile = openai_compatible_profile_by_id("aiapi-network").expect("aiapi-network profile");
+    assert_eq!(
+        openai_compatible_profile_static_models(profile),
+        ["deepseek-v4.1-flash"]
+    );
+
+    let model = |id: &str, kind: &[&str]| ModelInfo {
+        id: id.to_string(),
+        name: id.to_string(),
+        context_length: None,
+        pricing: Default::default(),
+        created: Some(0),
+        supported_endpoint_types: Vec::new(),
+        endpoint_capabilities: kind.iter().map(|v| v.to_string()).collect(),
+        input_modalities: Vec::new(),
+    };
+    crate::alphacode_provider_openrouter::save_disk_cache_with_source_for_namespace(
+        "aiapi-network",
+        &[
+            model("deepseek-v4.1-flash", &["text"]),
+            model("kling-v4-text-to-video", &["video"]),
+            model("flux-2-pro", &["image"]),
+            model("untyped-model", &[]),
+        ],
+        Some("https://api.aiapi.network/v1"),
+    );
+
+    for (id, chat) in [
+        ("deepseek-v4.1-flash", true),
+        ("kling-v4-text-to-video", false),
+        ("flux-2-pro", false),
+        ("untyped-model", true),
+        ("not-in-the-catalog", true),
+    ] {
+        assert_eq!(
+            openai_compatible_profile_model_supports_chat("aiapi-network", id),
+            chat,
+            "{id}"
+        );
+    }
+}
+
+#[test]
 fn orcarouter_multimodal_support_follows_the_catalog() {
     use crate::alphacode_provider_openrouter::ModelInfo;
 
