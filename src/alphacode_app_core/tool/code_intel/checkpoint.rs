@@ -371,9 +371,7 @@ fn read_snapshot(path: &Path) -> FileSnapshot {
             }
             Err(_) => {
                 if attempt < 19 {
-                    std::thread::sleep(std::time::Duration::from_millis(
-                        25 * (attempt as u64 + 1),
-                    ));
+                    std::thread::sleep(std::time::Duration::from_millis(25 * (attempt as u64 + 1)));
                 }
             }
         }
@@ -418,9 +416,7 @@ fn read_snapshot(path: &Path) -> FileSnapshot {
             }
             Err(_) => {
                 if attempt < 19 {
-                    std::thread::sleep(std::time::Duration::from_millis(
-                        25 * (attempt as u64 + 1),
-                    ));
+                    std::thread::sleep(std::time::Duration::from_millis(25 * (attempt as u64 + 1)));
                 }
             }
         }
