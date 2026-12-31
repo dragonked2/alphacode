@@ -240,6 +240,25 @@ fn unikey_cli_aliases_parse() {
 }
 
 #[test]
+fn aiapi_network_choice_round_trips_and_boots_its_profile() {
+    let provider = login_provider_for_choice(&ProviderChoice::AiapiNetwork)
+        .expect("aiapi-network choice must map to a login provider");
+    assert_eq!(
+        choice_for_login_provider(provider),
+        Some(ProviderChoice::AiapiNetwork)
+    );
+    let profile = profile_for_choice(&ProviderChoice::AiapiNetwork)
+        .expect("aiapi-network must resolve to an OpenAI-compatible profile");
+    assert_eq!(profile.id, ProviderChoice::AiapiNetwork.as_arg_value());
+    for name in ["aiapi-network", "aiapi.network"] {
+        assert_eq!(
+            ProviderChoice::from_str(name, true).ok(),
+            Some(ProviderChoice::AiapiNetwork)
+        );
+    }
+}
+
+#[test]
 fn orcarouter_choices_cover_both_login_paths() {
     let api = login_provider_for_choice(&ProviderChoice::Orcarouter)
         .expect("orcarouter choice must map to a login provider");

@@ -916,7 +916,21 @@ pub const TRUSTEDROUTER_LOGIN_PROVIDER: LoginProviderDescriptor = LoginProviderD
     order: LoginProviderSurfaceOrder::new(Some(51), Some(51), Some(51), Some(51), Some(51)),
 };
 
-pub(crate) const LOGIN_PROVIDERS: [LoginProviderDescriptor; 68] = [
+/// API-key login for the AI API (aiapi.network) OpenAI-compatible profile.
+pub const AIAPI_NETWORK_LOGIN_PROVIDER: LoginProviderDescriptor = LoginProviderDescriptor {
+    id: "aiapi-network",
+    display_name: "AI API (aiapi.network)",
+    auth_kind: LoginProviderAuthKind::ApiKey,
+    auth_state_key: LoginProviderAuthStateKey::OpenRouterLike,
+    auth_status_method: "AI API (aiapi.network) API key",
+    aliases: &["aiapi.network"],
+    menu_detail: "AI API (aiapi.network) API key",
+    recommended: false,
+    target: LoginProviderTarget::OpenAiCompatible(AIAPI_NETWORK_PROFILE),
+    order: LoginProviderSurfaceOrder::new(Some(52), Some(52), Some(52), Some(52), Some(52)),
+};
+
+pub(crate) const LOGIN_PROVIDERS: [LoginProviderDescriptor; 69] = [
     AUTO_IMPORT_LOGIN_PROVIDER,
     CLAUDE_LOGIN_PROVIDER,
     ALPHACLOUD_LOGIN_PROVIDER,
@@ -985,4 +999,5 @@ pub(crate) const LOGIN_PROVIDERS: [LoginProviderDescriptor; 68] = [
     SCROKROAD_LOGIN_PROVIDER,
     MARTLLM_LOGIN_PROVIDER,
     TRUSTEDROUTER_LOGIN_PROVIDER,
+    AIAPI_NETWORK_LOGIN_PROVIDER,
 ];

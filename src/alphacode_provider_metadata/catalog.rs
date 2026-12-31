@@ -744,7 +744,25 @@ pub const TRUSTEDROUTER_PROFILE: OpenAiCompatibleProfile = OpenAiCompatibleProfi
     requires_api_key: true,
 };
 
-pub(crate) const OPENAI_COMPAT_PROFILES: [OpenAiCompatibleProfile; 54] = [
+/// AI API (aiapi.network) — hosted OpenAI-compatible API with models from
+/// several labs.
+pub const AIAPI_NETWORK_PROFILE: OpenAiCompatibleProfile = OpenAiCompatibleProfile {
+    id: "aiapi-network",
+    display_name: "AI API (aiapi.network)",
+    // OpenAI-compatible Chat Completions at /v1/chat/completions with
+    // `Authorization: Bearer <key>`. GET /v1/models needs the key and marks
+    // each row with a `type`, because it also lists media and embedding models.
+    api_base: "https://api.aiapi.network/v1",
+    // Not the shorter `AI_API_KEY`: a key set for another service under that
+    // generic name must never be sent to this endpoint.
+    api_key_env: "AIAPI_NETWORK_API_KEY",
+    env_file: "aiapi-network.env",
+    setup_url: "https://aiapi.network/keys",
+    default_model: Some("deepseek-v4.1-flash"),
+    requires_api_key: true,
+};
+
+pub(crate) const OPENAI_COMPAT_PROFILES: [OpenAiCompatibleProfile; 55] = [
     GMICLOUD_PROFILE,
     OPENCODE_PROFILE,
     OPENCODE_GO_PROFILE,
@@ -799,6 +817,7 @@ pub(crate) const OPENAI_COMPAT_PROFILES: [OpenAiCompatibleProfile; 54] = [
     SCROKROAD_PROFILE,
     MARTLLM_PROFILE,
     TRUSTEDROUTER_PROFILE,
+    AIAPI_NETWORK_PROFILE,
 ];
 
 #[path = "catalog/login_catalog.rs"]
@@ -806,6 +825,7 @@ mod login_catalog;
 pub use login_catalog::AGENTROUTER_ANTHROPIC_LOGIN_PROVIDER;
 pub use login_catalog::AGENTROUTER_LOGIN_PROVIDER;
 pub use login_catalog::AI302_LOGIN_PROVIDER;
+pub use login_catalog::AIAPI_NETWORK_LOGIN_PROVIDER;
 pub use login_catalog::ALIBABA_CODING_PLAN_LOGIN_PROVIDER;
 pub use login_catalog::ALPHACLOUD_LOGIN_PROVIDER;
 pub use login_catalog::ALPHACODE_LOGIN_PROVIDER;

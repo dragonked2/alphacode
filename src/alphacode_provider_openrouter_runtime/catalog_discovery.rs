@@ -220,7 +220,7 @@ pub(super) fn parse_model_info_value(value: &Value) -> Option<ModelInfo> {
         pricing: parse_model_pricing(object.get("pricing")),
         created: object.get("created").and_then(value_as_u64),
         supported_endpoint_types: string_list_field(object, &["supported_endpoint_types"]),
-        endpoint_capabilities: string_list_field(object, &["endpoint_capabilities"]),
+        endpoint_capabilities: string_list_field(object, &["endpoint_capabilities", "type"]),
         input_modalities: object
             .get("architecture")
             .and_then(Value::as_object)

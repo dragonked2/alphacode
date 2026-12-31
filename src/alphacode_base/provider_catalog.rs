@@ -655,9 +655,9 @@ pub fn openai_compatible_profile_static_models(profile: OpenAiCompatibleProfile)
             push("gpt-oss-120b");
             push("zai-glm-4.7");
         }
-        // Scrokroad's `/models` needs the key, so keep the default selectable
-        // before the first refresh.
-        "musecode" | "scrokroad" => {
+        // Scrokroad's and AI API's `/models` need the key, so keep the default
+        // selectable before the first refresh.
+        "musecode" | "scrokroad" | "aiapi-network" => {
             if let Some(model) = profile.default_model {
                 push(model);
             }
@@ -927,6 +927,14 @@ pub fn openai_compatible_profile_model_supports_image_input(
 pub fn openai_compatible_profile_model_supports_chat(profile_id: &str, model: &str) -> bool {
     if profile_id.eq_ignore_ascii_case(crate::alphacode_provider_metadata::ORCAROUTER_PROFILE.id) {
         return orcarouter_model_supports_chat(model);
+    }
+    if profile_id.eq_ignore_ascii_case(AIAPI_NETWORK_PROFILE.id) {
+        // The catalog also lists image, video, audio and embedding models and
+        // says so in `type`. A model without a cached row stays selectable.
+        return cached_profile_model_info(profile_id, model).is_none_or(|info| {
+            info.endpoint_capabilities.is_empty()
+                || info.endpoint_capabilities.iter().any(|kind| kind == "text")
+        });
     }
     if profile_id.eq_ignore_ascii_case(MUSECODE_PROFILE.id) {
         // Meta's /models response also includes these families, but their

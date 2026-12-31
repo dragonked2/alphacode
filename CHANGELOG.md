@@ -6,6 +6,10 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Added AI API (aiapi.network) (`aiapi-network`) as an OpenAI-compatible API-key provider (`AIAPI_NETWORK_API_KEY`, `https://api.aiapi.network/v1`), defaulting to `deepseek-v4.1-flash`. Only the text models of its live list are offered for chat, and requests to it carry `X-Title: Alphacode`.
+
 ## [1.1.53]
 
 ### Added
