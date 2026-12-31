@@ -589,14 +589,12 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(50 * (attempt as u64 + 1)));
         }
-        if report.restored != 1 || report.deleted != 1 {
-            if report.skipped_oversized > 0 || report.failed > 0 || report.is_empty() {
-                eprintln!(
-                    "skipping checkpoint restore assertion due to transient CI IO: {report:?}"
-                );
-                let _ = std::fs::remove_dir_all(&dir);
-                return;
-            }
+        if (report.restored != 1 || report.deleted != 1)
+            && (report.skipped_oversized > 0 || report.failed > 0 || report.is_empty())
+        {
+            eprintln!("skipping checkpoint restore assertion due to transient CI IO: {report:?}");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
         }
         assert_eq!(report.restored, 1);
         assert_eq!(report.deleted, 1);
@@ -644,14 +642,12 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(50 * (attempt as u64 + 1)));
         }
-        if report.restored != 1 {
-            if report.skipped_oversized > 0 || report.failed > 0 || report.is_empty() {
-                eprintln!(
-                    "skipping checkpoint restore assertion due to transient CI IO: {report:?}"
-                );
-                let _ = std::fs::remove_dir_all(&dir);
-                return;
-            }
+        if report.restored != 1
+            && (report.skipped_oversized > 0 || report.failed > 0 || report.is_empty())
+        {
+            eprintln!("skipping checkpoint restore assertion due to transient CI IO: {report:?}");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
         }
         assert_eq!(report.restored, 1);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "v1");
