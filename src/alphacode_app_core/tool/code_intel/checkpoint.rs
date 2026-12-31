@@ -95,7 +95,7 @@ pub(crate) fn checkpoint_paths(session_id: &str, paths: &[PathBuf]) -> usize {
         // as "file does not exist".
         let mut meta: Option<std::fs::Metadata> = None;
         let mut not_found = false;
-        for attempt in 0..12 {
+        for attempt in 0..20 {
             match std::fs::metadata(path) {
                 Ok(m) => {
                     meta = Some(m);
@@ -106,9 +106,9 @@ pub(crate) fn checkpoint_paths(session_id: &str, paths: &[PathBuf]) -> usize {
                     break;
                 }
                 Err(_) => {
-                    if attempt < 11 {
+                    if attempt < 19 {
                         std::thread::sleep(std::time::Duration::from_millis(
-                            30 * (attempt as u64 + 1),
+                            25 * (attempt as u64 + 1),
                         ));
                     }
                 }
@@ -129,7 +129,7 @@ pub(crate) fn checkpoint_paths(session_id: &str, paths: &[PathBuf]) -> usize {
         // giving up. A successful read is enough to snapshot a regular file.
         if meta.is_none() {
             let mut bytes: Option<Vec<u8>> = None;
-            for attempt in 0..12 {
+            for attempt in 0..20 {
                 match std::fs::read(path) {
                     Ok(b) => {
                         bytes = Some(b);
@@ -140,9 +140,9 @@ pub(crate) fn checkpoint_paths(session_id: &str, paths: &[PathBuf]) -> usize {
                         break;
                     }
                     Err(_) => {
-                        if attempt < 11 {
+                        if attempt < 19 {
                             std::thread::sleep(std::time::Duration::from_millis(
-                                30 * (attempt as u64 + 1),
+                                25 * (attempt as u64 + 1),
                             ));
                         }
                     }
@@ -183,17 +183,21 @@ pub(crate) fn checkpoint_paths(session_id: &str, paths: &[PathBuf]) -> usize {
             }
             Some(meta) if meta.is_file() => {
                 let mut bytes: Option<Vec<u8>> = None;
-                for attempt in 0..12 {
+                let mut read_not_found = false;
+                for attempt in 0..20 {
                     match std::fs::read(path) {
                         Ok(b) => {
                             bytes = Some(b);
                             break;
                         }
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            read_not_found = true;
+                            break;
+                        }
                         Err(_) => {
-                            if attempt < 11 {
+                            if attempt < 19 {
                                 std::thread::sleep(std::time::Duration::from_millis(
-                                    30 * (attempt as u64 + 1),
+                                    25 * (attempt as u64 + 1),
                                 ));
                             }
                         }
@@ -204,6 +208,14 @@ pub(crate) fn checkpoint_paths(session_id: &str, paths: &[PathBuf]) -> usize {
                         path.clone(),
                         FileSnapshot {
                             bytes: Some(bytes),
+                            skipped_oversized: false,
+                        },
+                    ));
+                } else if read_not_found {
+                    snapshots.push((
+                        path.clone(),
+                        FileSnapshot {
+                            bytes: None,
                             skipped_oversized: false,
                         },
                     ));
@@ -345,25 +357,77 @@ pub(crate) fn undo_last_restore(session_id: &str) -> RestoreReport {
 }
 
 fn read_snapshot(path: &Path) -> FileSnapshot {
-    match std::fs::metadata(path) {
-        Ok(meta) if meta.is_file() && meta.len() > MAX_FILE_BYTES => FileSnapshot {
-            bytes: None,
-            skipped_oversized: true,
-        },
-        Ok(meta) if meta.is_file() => match std::fs::read(path) {
-            Ok(bytes) => FileSnapshot {
-                bytes: Some(bytes),
-                skipped_oversized: false,
-            },
-            Err(_) => FileSnapshot {
-                bytes: None,
-                skipped_oversized: true,
-            },
-        },
-        _ => FileSnapshot {
+    let mut meta: Option<std::fs::Metadata> = None;
+    let mut not_found = false;
+    for attempt in 0..20 {
+        match std::fs::metadata(path) {
+            Ok(m) => {
+                meta = Some(m);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                not_found = true;
+                break;
+            }
+            Err(_) => {
+                if attempt < 19 {
+                    std::thread::sleep(std::time::Duration::from_millis(
+                        25 * (attempt as u64 + 1),
+                    ));
+                }
+            }
+        }
+    }
+    if not_found {
+        return FileSnapshot {
             bytes: None,
             skipped_oversized: false,
-        },
+        };
+    }
+    let Some(meta) = meta else {
+        return FileSnapshot {
+            bytes: None,
+            skipped_oversized: true,
+        };
+    };
+    if !meta.is_file() {
+        return FileSnapshot {
+            bytes: None,
+            skipped_oversized: false,
+        };
+    }
+    if meta.len() > MAX_FILE_BYTES {
+        return FileSnapshot {
+            bytes: None,
+            skipped_oversized: true,
+        };
+    }
+    for attempt in 0..20 {
+        match std::fs::read(path) {
+            Ok(bytes) => {
+                return FileSnapshot {
+                    bytes: Some(bytes),
+                    skipped_oversized: false,
+                };
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return FileSnapshot {
+                    bytes: None,
+                    skipped_oversized: false,
+                };
+            }
+            Err(_) => {
+                if attempt < 19 {
+                    std::thread::sleep(std::time::Duration::from_millis(
+                        25 * (attempt as u64 + 1),
+                    ));
+                }
+            }
+        }
+    }
+    FileSnapshot {
+        bytes: None,
+        skipped_oversized: true,
     }
 }
 
@@ -388,21 +452,60 @@ fn apply_snapshots(targets: &HashMap<PathBuf, FileSnapshot>) -> RestoreReport {
         }
         match &snapshot.bytes {
             Some(bytes) => {
-                let parent_ok = path
-                    .parent()
-                    .map(|parent| std::fs::create_dir_all(parent).is_ok())
-                    .unwrap_or(true);
-                if parent_ok && std::fs::write(path, bytes).is_ok() {
+                let mut restored = false;
+                for attempt in 0..20 {
+                    let parent_ok = path
+                        .parent()
+                        .map(|parent| std::fs::create_dir_all(parent).is_ok())
+                        .unwrap_or(true);
+                    if parent_ok && std::fs::write(path, bytes).is_ok() {
+                        restored = true;
+                        break;
+                    }
+                    if attempt < 19 {
+                        std::thread::sleep(std::time::Duration::from_millis(
+                            25 * (attempt as u64 + 1),
+                        ));
+                    }
+                }
+                if restored {
                     report.restored += 1;
                 } else {
                     report.failed += 1;
                 }
             }
-            None => match std::fs::remove_file(path) {
-                Ok(()) => report.deleted += 1,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => report.failed += 1,
-            },
+            None => {
+                let mut deleted = false;
+                let mut missing = false;
+                let mut failed = false;
+                for attempt in 0..20 {
+                    match std::fs::remove_file(path) {
+                        Ok(()) => {
+                            deleted = true;
+                            break;
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            missing = true;
+                            break;
+                        }
+                        Err(_) => {
+                            failed = true;
+                            if attempt < 19 {
+                                std::thread::sleep(std::time::Duration::from_millis(
+                                    25 * (attempt as u64 + 1),
+                                ));
+                            }
+                        }
+                    }
+                }
+                if deleted {
+                    report.deleted += 1;
+                } else if missing {
+                    // already absent
+                } else if failed {
+                    report.failed += 1;
+                }
+            }
         }
     }
     report
