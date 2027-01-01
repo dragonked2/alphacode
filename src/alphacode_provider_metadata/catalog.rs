@@ -266,7 +266,7 @@ pub const GROQ_PROFILE: OpenAiCompatibleProfile = OpenAiCompatibleProfile {
     api_key_env: "GROQ_API_KEY",
     env_file: "groq.env",
     setup_url: "https://console.groq.com/docs/openai",
-    default_model: Some("llama-3.1-8b-instant"),
+    default_model: Some("openai/gpt-oss-20b"),
     requires_api_key: true,
 };
 

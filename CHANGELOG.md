@@ -6,6 +6,10 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed Groq login validation returning HTTP 404 by replacing the retired `llama-3.1-8b-instant` default with `openai/gpt-oss-20b`.
+
 ## [1.1.53]
 
 ### Added
