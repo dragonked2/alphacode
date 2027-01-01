@@ -1457,6 +1457,10 @@ Thanks to everyone who has contributed code, tests, or reviews.
 - [@Ahmed-Makled](https://github.com/Ahmed-Makled): fixed a macOS/iTerm2 input freeze caused by mouse-move event floods ([#39](https://github.com/dragonked2/alphacode/pull/39)).
 - [@Ahmedfahmy8308](https://github.com/Ahmedfahmy8308): cross-platform native GUI (loopback WebSocket bridge with CSWSH origin checks + React workbench), Arabic BiDi/RTL shaping across CLI/TUI/markdown, Gemini/Antigravity schema normalization and failover diagnostics, unified OAuth account visibility, reliable conversation auto-titling, and the Bedrock feature gate, fast streaming retries, and workspace-chat synchronization in [#188](https://github.com/dragonked2/alphacode/pull/188). Thank you!
 - [@3bdulrahmanOthman](https://github.com/3bdulrahmanOthman): created [design-director](https://github.com/3bdulrahmanOthman/design-director) (MIT), the provider-neutral design-direction system that AlphaCode's bundled `design-director` skill (`/design-director`) is based on. Thank you!
+- [@MarouaHattab](https://github.com/MarouaHattab): fixed Gemini thought-signature preservation across streaming and follow-up tool calls in [#237](https://github.com/dragonked2/alphacode/pull/237). Thank you!
+- [@deepa-wagent](https://github.com/deepa-wagent): added the AI API (`aiapi.network`) OpenAI-compatible provider in [#229](https://github.com/dragonked2/alphacode/pull/229). Thank you!
+- [@anubisrouter](https://github.com/anubisrouter): added the Anubis Router OpenAI-compatible provider in [#226](https://github.com/dragonked2/alphacode/pull/226). Thank you!
+- [@ym2632600](https://github.com/ym2632600): reported the Termux (Android arm64) `arboard` source-build failure with a clear reproduction and fix suggestion in [#230](https://github.com/dragonked2/alphacode/issues/230). Thank you!
 
 ## Sponsors and partners
 
