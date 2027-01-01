@@ -148,7 +148,6 @@ resvg = "0.47"
 usvg = "0.47"
 syntect = { version = "5", default-features = false, features = ["default-syntaxes", "default-themes", "regex-fancy"] }
 mdwright-latex = "0.1.3"
-arboard = { version = "3", features = ["wayland-data-control"] }
 
 # Optional integrations
 # The alpha pin is required by the current notify_email implementation
@@ -418,3 +417,7 @@ debug = "line-tables-only"
 # harness object gets too large. Non-incremental test linking succeeds.
 # Dev builds keep incremental=true for speed; tests must link reliably.
 incremental = false
+
+# Android (Termux) has no arboard backend; use termux-api/OSC52 fallback in code.
+[target.'cfg(not(target_os = "android"))'.dependencies]
+arboard = { version = "3", features = ["wayland-data-control"] }

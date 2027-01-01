@@ -141,6 +141,28 @@ fn copy_to_clipboard(text: &str) -> Result<()> {
         let _ = crate::alphacode_core::fs::set_permissions_owner_only(&path);
         Ok(())
     }
+    #[cfg(target_os = "android")]
+    {
+        use std::io::Write;
+        use std::process::Command;
+        // Termux: prefer termux-api clipboard commands. If termux-api is not
+        // installed, emit OSC 52 as a best-effort terminal fallback.
+        if let Ok(mut child) = Command::new("termux-clipboard-set")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+        {
+            if let Some(ref mut stdin) = child.stdin {
+                stdin.write_all(text.as_bytes())?;
+            }
+            let status = child.wait()?;
+            if status.success() {
+                return Ok(());
+            }
+        }
+        copy_to_clipboard_osc52_stdout(text)
+            .map_err(|error| anyhow::anyhow!("termux-clipboard-set unavailable: {error}"))?;
+        Ok(())
+    }
     #[cfg(target_os = "windows")]
     {
         // Windows: write in-process via arboard (the backend the TUI already
@@ -189,6 +211,27 @@ fn paste_from_clipboard() -> Result<(String, bool)> {
         let truncated = bytes.len() > MAX_CLIPBOARD_BYTES;
         bytes.truncate(MAX_CLIPBOARD_BYTES);
         Ok((String::from_utf8_lossy(&bytes).into_owned(), truncated))
+    }
+    #[cfg(target_os = "android")]
+    {
+        let output = std::process::Command::new("termux-clipboard-get").output()?;
+        if !output.status.success() {
+            anyhow::bail!(
+                "termux-clipboard-get exited with {} (install termux-api for clipboard access)",
+                output.status
+            );
+        }
+        let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+        let mut truncated = false;
+        if text.len() > MAX_CLIPBOARD_BYTES {
+            let mut end = MAX_CLIPBOARD_BYTES;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.truncate(end);
+            truncated = true;
+        }
+        Ok((text, truncated))
     }
     #[cfg(target_os = "windows")]
     {
@@ -285,4 +328,20 @@ fn run_clipboard_reader(program: &str, args: &[&str]) -> Result<(String, bool)> 
 #[cfg(target_os = "linux")]
 fn clipboard_fallback_path() -> std::path::PathBuf {
     crate::storage::runtime_dir().join("clipboard-fallback.txt")
+}
+
+#[cfg(target_os = "android")]
+fn copy_to_clipboard_osc52_stdout(text: &str) -> Result<()> {
+    use base64::Engine as _;
+    use std::io::{IsTerminal, Write};
+
+    let mut out = std::io::stdout().lock();
+    if !out.is_terminal() {
+        anyhow::bail!("stdout is not a terminal for OSC 52 fallback");
+    }
+    let encoded = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+    let seq = format!("\x1b]52;c;{}\x07", encoded);
+    out.write_all(seq.as_bytes())?;
+    out.flush()?;
+    Ok(())
 }

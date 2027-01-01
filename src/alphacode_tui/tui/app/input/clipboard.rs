@@ -85,20 +85,34 @@ where
 }
 
 pub(super) fn read_clipboard_text() -> Option<String> {
-    let text = arboard::Clipboard::new()
-        .and_then(|mut clipboard| clipboard.get_text())
-        .ok();
-
-    // arboard can read Wayland directly when the compositor exposes data
-    // control. Keep wl-paste for compositors and MIME types it cannot read.
-    #[cfg(target_os = "linux")]
-    if text.as_ref().is_none_or(|text| text.trim().is_empty())
-        && std::env::var_os("WAYLAND_DISPLAY").is_some()
+    #[cfg(target_os = "android")]
     {
-        return read_wayland_clipboard_text().or(text);
+        let output = std::process::Command::new("termux-clipboard-get")
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        return String::from_utf8(output.stdout).ok();
     }
 
-    text
+    #[cfg(not(target_os = "android"))]
+    {
+        let text = arboard::Clipboard::new()
+            .and_then(|mut clipboard| clipboard.get_text())
+            .ok();
+
+        // arboard can read Wayland directly when the compositor exposes data
+        // control. Keep wl-paste for compositors and MIME types it cannot read.
+        #[cfg(target_os = "linux")]
+        if text.as_ref().is_none_or(|text| text.trim().is_empty())
+            && std::env::var_os("WAYLAND_DISPLAY").is_some()
+        {
+            return read_wayland_clipboard_text().or(text);
+        }
+
+        text
+    }
 }
 
 #[cfg(target_os = "linux")]

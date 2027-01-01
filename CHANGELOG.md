@@ -14,6 +14,7 @@ adheres to [Semantic Versioning](https://semver.org/).
 - Clarified hunt/runtime guidance to avoid identical retry loops: timeout and scope-block messages now direct the agent to record the blocker and continue with in-scope or alternative approaches.
 - Clarified hunt-mode held-command guidance so missions that explicitly authorize evidence preservation pass a substantive justification on the first attempt.
 - Added hunt closure discipline: repeated identical failures are capped and recorded as blockers, and missions with named deliverables must verify the artifact exists before ending.
+- Fixed Termux (Android arm64) source builds by making `arboard` non-Android-only and adding a Termux clipboard backend (`termux-clipboard-get/set`, with OSC 52 copy fallback).
 
 ## [1.1.53]
 

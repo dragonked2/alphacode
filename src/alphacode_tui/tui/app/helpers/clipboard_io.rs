@@ -139,36 +139,46 @@ pub(in crate::alphacode_tui::tui::app) fn copy_to_clipboard_status(
         // fail fast for lack of a display server.
         #[cfg(not(any(windows, target_os = "macos")))]
         {
-            if clipboard_helper::copy_via_clipboard_helper("wl-copy", &[], text) {
-                return ClipboardWriteResult::Copied;
-            }
-            // X11: prefer xclip/xsel over arboard. arboard's X11 backend sets the
-            // selection on a connection it owns and then closes it when the
-            // `Clipboard` is dropped, so the selection owner disappears and the
-            // clipboard silently reverts (issue #684) even though `set_text`
-            // returned Ok. xclip and xsel fork a background process that keeps
-            // owning the selection until a paste, which is what users expect.
-            if clipboard_helper::copy_via_clipboard_helper(
-                "xclip",
-                &["-selection", "clipboard"],
-                text,
-            ) {
-                return ClipboardWriteResult::Copied;
-            }
-            if clipboard_helper::copy_via_clipboard_helper(
-                "xsel",
-                &["--clipboard", "--input"],
-                text,
-            ) {
-                return ClipboardWriteResult::Copied;
-            }
-            if arboard::Clipboard::new()
-                .and_then(|mut cb| cb.set_text(text.to_string()))
-                .is_ok()
+            #[cfg(target_os = "android")]
             {
-                return ClipboardWriteResult::Copied;
+                if clipboard_helper::copy_via_clipboard_helper("termux-clipboard-set", &[], text) {
+                    return ClipboardWriteResult::Copied;
+                }
+                return terminal_clipboard_result(copy_to_clipboard_osc52(text));
             }
-            terminal_clipboard_result(copy_to_clipboard_osc52(text))
+            #[cfg(not(target_os = "android"))]
+            {
+                if clipboard_helper::copy_via_clipboard_helper("wl-copy", &[], text) {
+                    return ClipboardWriteResult::Copied;
+                }
+                // X11: prefer xclip/xsel over arboard. arboard's X11 backend sets the
+                // selection on a connection it owns and then closes it when the
+                // `Clipboard` is dropped, so the selection owner disappears and the
+                // clipboard silently reverts (issue #684) even though `set_text`
+                // returned Ok. xclip and xsel fork a background process that keeps
+                // owning the selection until a paste, which is what users expect.
+                if clipboard_helper::copy_via_clipboard_helper(
+                    "xclip",
+                    &["-selection", "clipboard"],
+                    text,
+                ) {
+                    return ClipboardWriteResult::Copied;
+                }
+                if clipboard_helper::copy_via_clipboard_helper(
+                    "xsel",
+                    &["--clipboard", "--input"],
+                    text,
+                ) {
+                    return ClipboardWriteResult::Copied;
+                }
+                if arboard::Clipboard::new()
+                    .and_then(|mut cb| cb.set_text(text.to_string()))
+                    .is_ok()
+                {
+                    return ClipboardWriteResult::Copied;
+                }
+                terminal_clipboard_result(copy_to_clipboard_osc52(text))
+            }
         }
     }
 }
@@ -322,6 +332,7 @@ pub(in crate::alphacode_tui::tui::app) fn clipboard_image() -> Option<(String, S
     }
 
     // Fallback: arboard (works on X11/XWayland and macOS via NSPasteboard)
+    #[cfg(not(target_os = "android"))]
     if let Ok(mut clipboard) = arboard::Clipboard::new()
         && let Ok(img) = clipboard.get_image()
         && let Some(png_data) = encode_rgba_as_png(img.width, img.height, &img.bytes)
