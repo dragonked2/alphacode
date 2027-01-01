@@ -984,6 +984,142 @@ fn stream_open_deadline_outlasts_single_provider_waits() {
     assert!(deadline > Duration::from_secs(1200));
 }
 
+#[derive(Clone)]
+struct SignedToolProvider {
+    calls: Arc<AtomicUsize>,
+    batch: &'static [(&'static str, Option<&'static str>)],
+}
+
+fn tool_signatures(blocks: &[ContentBlock]) -> impl Iterator<Item = (&str, Option<&str>)> {
+    blocks.iter().filter_map(|block| match block {
+        ContentBlock::ToolUse {
+            id,
+            thought_signature,
+            ..
+        } => Some((id.as_str(), thought_signature.as_deref())),
+        _ => None,
+    })
+}
+
+#[async_trait::async_trait]
+impl crate::alphacode_app_core::provider::Provider for SignedToolProvider {
+    async fn complete(
+        &self,
+        messages: &[Message],
+        _tools: &[ToolDefinition],
+        _system: &str,
+        _resume_session_id: Option<&str>,
+    ) -> anyhow::Result<crate::alphacode_app_core::provider::EventStream> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) > 0 {
+            let replayed: Vec<_> = messages
+                .iter()
+                .filter(|message| message.role == Role::Assistant)
+                .flat_map(|message| tool_signatures(&message.content))
+                .collect();
+            assert_eq!(replayed, self.batch, "follow-up request");
+            return Ok(Box::pin(tokio_stream::iter([
+                Ok(StreamEvent::TextDelta("Fixture data.".into())),
+                Ok(StreamEvent::MessageEnd {
+                    stop_reason: Some("stop".into()),
+                }),
+            ])));
+        }
+
+        let mut events = Vec::new();
+        for &(id, signature) in self.batch {
+            events.push(StreamEvent::ToolUseStart {
+                id: id.into(),
+                name: "read".into(),
+            });
+            events.push(StreamEvent::ToolInputDelta(json!({"path": id}).to_string()));
+            events.push(StreamEvent::ToolUseEnd);
+            if let Some(signature) = signature {
+                events.push(StreamEvent::ToolUseSignature(signature.into()));
+            }
+        }
+        // Parallel calls can finish out of order. Results must not move signatures.
+        for &(id, _) in self.batch.iter().rev() {
+            events.push(StreamEvent::ToolResult {
+                tool_use_id: id.into(),
+                content: "fixture data".into(),
+                is_error: false,
+            });
+        }
+        events.push(StreamEvent::MessageEnd {
+            stop_reason: Some("tool_use".into()),
+        });
+        Ok(Box::pin(tokio_stream::iter(events.into_iter().map(Ok))))
+    }
+
+    fn name(&self) -> &str {
+        "signed-tool-test"
+    }
+
+    fn model(&self) -> String {
+        "signed-tool-test-model".into()
+    }
+
+    fn fork(&self) -> Arc<dyn crate::alphacode_app_core::provider::Provider> {
+        Arc::new(self.clone())
+    }
+}
+
+#[tokio::test]
+async fn streaming_preserves_tool_signatures_in_history_and_follow_up() {
+    let _env_lock = crate::storage::lock_test_env();
+    let temp_home = tempfile::tempdir().unwrap();
+    let previous_home = std::env::var_os("ALPHACODE_HOME");
+    crate::alphacode_core::env::set_var("ALPHACODE_HOME", temp_home.path());
+    let _restore_home = RestoreAlphacodeHome(previous_home);
+
+    const BATCHES: &[&[(&str, Option<&str>)]] = &[
+        &[("a", Some("sig-a"))],
+        &[("a", None)],
+        &[("a", Some("sig-a")), ("b", Some("sig-b"))],
+        &[("a", Some("sig-a")), ("b", None)],
+    ];
+    for &batch in BATCHES {
+        let provider = Arc::new(SignedToolProvider {
+            calls: Arc::new(AtomicUsize::new(0)),
+            batch,
+        });
+        let mut agent = Agent::new(provider.clone(), crate::tool::Registry::empty());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        agent
+            .run_once_streaming_mpsc("Summarize the files.", Vec::new(), None, sender)
+            .await
+            .unwrap();
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+        let stored: Vec<_> = agent
+            .messages()
+            .iter()
+            .filter(|message| message.role == Role::Assistant)
+            .flat_map(|message| tool_signatures(&message.content))
+            .collect();
+        assert_eq!(stored, batch, "stored assistant history");
+    }
+}
+
+#[tokio::test]
+async fn headless_capture_replays_signed_and_unsigned_tool_calls() {
+    let _env_lock = crate::storage::lock_test_env();
+    let temp_home = tempfile::tempdir().unwrap();
+    let previous_home = std::env::var_os("ALPHACODE_HOME");
+    crate::alphacode_core::env::set_var("ALPHACODE_HOME", temp_home.path());
+    let _restore_home = RestoreAlphacodeHome(previous_home);
+
+    let provider = Arc::new(SignedToolProvider {
+        calls: Arc::new(AtomicUsize::new(0)),
+        batch: &[("a", Some("sig-a")), ("b", None), ("c", Some("sig-c"))],
+    });
+    let mut agent = Agent::new(provider.clone(), crate::tool::Registry::empty());
+    agent
+        .run_once_capture("Summarize the files.")
+        .await
+        .unwrap();
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+}
+
 /// A provider that emits one (invalid, against the empty registry) tool
 /// call on every iteration and never stops on its own.
 #[derive(Clone)]

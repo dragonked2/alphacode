@@ -89,6 +89,7 @@ struct ToolCallAccumulator {
     id: String,
     name: String,
     arguments: String,
+    thought_signature: Option<String>,
 }
 
 impl OpenRouterStream {
@@ -213,6 +214,11 @@ impl OpenRouterStream {
         self.pending
             .push_back(StreamEvent::ToolInputDelta(tc.arguments));
         self.pending.push_back(StreamEvent::ToolUseEnd);
+        // Both agent loops attach this event to the most recently completed call.
+        if let Some(signature) = tc.thought_signature {
+            self.pending
+                .push_back(StreamEvent::ToolUseSignature(signature));
+        }
     }
 
     fn flush_tool_call_accumulators(&mut self) {
@@ -240,12 +246,42 @@ impl OpenRouterStream {
         }
     }
 
+    fn signature_call_index(&self, id: Option<&str>, name: Option<&str>) -> Option<u64> {
+        let id = id.map(str::trim).filter(|s| !s.is_empty());
+        let mut matches = self
+            .tool_call_accumulators
+            .iter()
+            .filter(|(_, call)| id.is_none_or(|id| id == call.id));
+        if let Some((&index, _)) = matches.next() {
+            return matches.next().is_none().then_some(index);
+        }
+        // A new named call can start in its own unindexed frame.
+        if id.is_some() && name.is_some_and(|s| !s.trim().is_empty()) {
+            return self
+                .tool_call_accumulators
+                .last_key_value()?
+                .0
+                .checked_add(1);
+        }
+        None
+    }
+
+    fn fail_tool_signature(&mut self, message: &str) {
+        self.tool_call_accumulators.clear();
+        self.message_end_emitted = true;
+        self.pending.push_back(StreamEvent::Error {
+            message: message.into(),
+            retry_after_secs: None,
+        });
+    }
+
     fn apply_tool_call_delta(
         &mut self,
         index: u64,
         id: Option<&str>,
         name: Option<&str>,
         arguments: Option<&str>,
+        thought_signature: Option<&str>,
     ) {
         let incoming_id = id.map(str::trim).filter(|value| !value.is_empty());
 
@@ -263,6 +299,20 @@ impl OpenRouterStream {
         }
 
         let tc = self.tool_call_accumulators.entry(index).or_default();
+
+        // Signatures are opaque values, not incremental argument fragments.
+        if let Some(signature) = thought_signature.filter(|s| !s.is_empty()) {
+            if tc
+                .thought_signature
+                .as_deref()
+                .is_some_and(|s| s != signature)
+            {
+                self.fail_tool_signature("Conflicting thought signatures for one tool call");
+                return;
+            }
+            tc.thought_signature
+                .get_or_insert_with(|| signature.to_owned());
+        }
 
         if tc.id.is_empty()
             && let Some(incoming_id) = incoming_id
@@ -491,19 +541,44 @@ impl OpenRouterStream {
                         // Tool calls
                         if let Some(tool_calls) = delta.get("tool_calls").and_then(|t| t.as_array())
                         {
-                            for tc in tool_calls {
-                                let index = tc.get("index").and_then(|i| i.as_u64()).unwrap_or(0);
+                            let continuing = !self.tool_call_accumulators.is_empty();
+                            for (position, tc) in tool_calls.iter().enumerate() {
+                                let id = tc.get("id").and_then(Value::as_str);
                                 let function = tc.get("function");
+                                let name =
+                                    function.and_then(|f| f.get("name")).and_then(Value::as_str);
+                                let signature = tc
+                                    .pointer("/extra_content/google/thought_signature")
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.is_empty());
+                                // A later delta may contain only a subset of the original calls.
+                                let index = if let Some(index) =
+                                    tc.get("index").and_then(Value::as_u64)
+                                {
+                                    index
+                                } else if continuing && signature.is_some() {
+                                    let Some(index) = self.signature_call_index(id, name) else {
+                                        self.fail_tool_signature(
+                                            "Cannot identify tool call for thought signature",
+                                        );
+                                        return self.pending.pop_front();
+                                    };
+                                    index
+                                } else {
+                                    position as u64
+                                };
                                 self.apply_tool_call_delta(
                                     index,
-                                    tc.get("id").and_then(|i| i.as_str()),
-                                    function
-                                        .and_then(|f| f.get("name"))
-                                        .and_then(|n| n.as_str()),
+                                    id,
+                                    name,
                                     function
                                         .and_then(|f| f.get("arguments"))
                                         .and_then(|a| a.as_str()),
+                                    signature,
                                 );
+                                if self.message_end_emitted {
+                                    return self.pending.pop_front();
+                                }
                             }
                         }
                     }
@@ -1131,6 +1206,129 @@ mod tests {
     }
 
     #[test]
+    fn complete_message_keeps_signatures_on_their_own_calls() {
+        let mut stream = test_stream();
+        let frame = serde_json::json!({"choices": [{
+            "message": {"tool_calls": [
+                {"id":"a","function":{"name":"read","arguments":"{}"},
+                 "extra_content":{"google":{"thought_signature":"sig-A+/="}}},
+                {"id":"b","function":{"name":"read","arguments":"{}"}},
+                {"id":"c","function":{"name":"read","arguments":"{}"},
+                 "extra_content":{"google":{"thought_signature":"sig-C"}}}
+            ]},
+            "finish_reason":"tool_calls"
+        }]});
+        stream.buffer = format!("data: {frame}\n\ndata: [DONE]\n\n");
+        let events: Vec<_> = std::iter::from_fn(|| stream.parse_next_event()).collect();
+        use StreamEvent::*;
+        assert!(matches!(events.as_slice(), [
+            ToolUseStart { id: a, .. }, ToolInputDelta(_), ToolUseEnd, ToolUseSignature(first),
+            ToolUseStart { id: b, .. }, ToolInputDelta(_), ToolUseEnd,
+            ToolUseStart { id: c, .. }, ToolInputDelta(_), ToolUseEnd, ToolUseSignature(last),
+            MessageEnd { .. }
+        ] if a == "a" && b == "b" && c == "c" && first == "sig-A+/=" && last == "sig-C"));
+    }
+
+    #[tokio::test]
+    async fn fragmented_parallel_calls_keep_late_and_repeated_signatures_by_index() {
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[",
+            r#"{"index":0,"id":"a","function":{"name":"read","arguments":"{"}},"#,
+            r#"{"index":1,"id":"b","function":{"name":"read","arguments":"{}"},"extra_content":{"google":{"thought_signature":"B"}}}"#,
+            "]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[",
+            r#"{"index":1,"extra_content":{"google":{"thought_signature":"B"}}},"#,
+            r#"{"index":0,"function":{"arguments":"}"},"extra_content":{"google":{"thought_signature":"A+/="}}}"#,
+            "]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+        );
+        let chunks = body
+            .as_bytes()
+            .chunks(7)
+            .map(|chunk| Ok(Bytes::copy_from_slice(chunk)));
+        let mut stream = OpenRouterStream::new(
+            futures::stream::iter(chunks),
+            "test-model".into(),
+            Arc::new(Mutex::new(None)),
+        );
+        for (expected_id, expected_signature) in [("a", "A+/="), ("b", "B")] {
+            assert!(
+                matches!(stream.next().await, Some(Ok(StreamEvent::ToolUseStart { id, .. })) if id == expected_id)
+            );
+            assert!(
+                matches!(stream.next().await, Some(Ok(StreamEvent::ToolInputDelta(args))) if args == "{}")
+            );
+            assert!(matches!(
+                stream.next().await,
+                Some(Ok(StreamEvent::ToolUseEnd))
+            ));
+            assert!(
+                matches!(stream.next().await, Some(Ok(StreamEvent::ToolUseSignature(sig))) if sig == expected_signature)
+            );
+        }
+        assert!(matches!(
+            stream.next().await,
+            Some(Ok(StreamEvent::MessageEnd { .. }))
+        ));
+        assert!(stream.next().await.is_none());
+    }
+
+    #[test]
+    fn sparse_signature_delta_uses_the_call_id_or_rejects_ambiguity() {
+        use StreamEvent::*;
+        for id in [None, Some("unknown"), Some("b")] {
+            let mut stream = test_stream();
+            for (index, call) in [(0, "a"), (1, "b")] {
+                stream.apply_tool_call_delta(index, Some(call), Some("read"), Some("{}"), None);
+            }
+            let mut delta = serde_json::json!({
+                "extra_content": {"google": {"thought_signature": "B"}}
+            });
+            if let Some(id) = id {
+                delta["id"] = id.into();
+            }
+            let frame = serde_json::json!({"choices": [{
+                "delta": {"tool_calls": [delta]}, "finish_reason": "tool_calls"
+            }]});
+            stream.buffer = format!("data: {frame}\n\ndata: [DONE]\n\n");
+            let events: Vec<_> = std::iter::from_fn(|| stream.parse_next_event()).collect();
+            if id != Some("b") {
+                assert!(matches!(events.as_slice(), [Error { .. }]));
+            } else {
+                assert!(matches!(events.as_slice(), [
+                    ToolUseStart { id: a, .. }, ToolInputDelta(_), ToolUseEnd,
+                    ToolUseStart { id: b, .. }, ToolInputDelta(_), ToolUseEnd,
+                    ToolUseSignature(sig), MessageEnd { .. }
+                ] if a == "a" && b == "b" && sig == "B"));
+            }
+        }
+    }
+
+    #[test]
+    fn unindexed_signature_requires_a_unique_call_or_a_new_named_call() {
+        let mut stream = test_stream();
+        stream.apply_tool_call_delta(4, Some("a"), Some("read"), Some("{}"), None);
+        assert_eq!(stream.signature_call_index(None, None), Some(4));
+        assert_eq!(
+            stream.signature_call_index(Some("b"), Some("read")),
+            Some(5)
+        );
+        stream.apply_tool_call_delta(5, Some("a"), Some("read"), Some("{}"), None);
+        assert_eq!(stream.signature_call_index(Some("a"), None), None);
+    }
+
+    #[test]
+    fn conflicting_signatures_stop_the_stream_without_emitting_the_call() {
+        let mut stream = test_stream();
+        stream.apply_tool_call_delta(0, Some("a"), Some("read"), Some("{}"), Some("A"));
+        stream.apply_tool_call_delta(0, None, None, None, Some("B"));
+        assert!(matches!(
+            stream.parse_next_event(),
+            Some(StreamEvent::Error { .. })
+        ));
+        assert!(stream.parse_next_event().is_none());
+    }
+
+    #[test]
     fn parse_next_event_coalesces_repeated_tool_call_id_chunks() {
         let provider_pin = Arc::new(std::sync::Mutex::new(None));
         let mut stream =
@@ -1314,7 +1512,7 @@ mod tests {
     fn tool_argument_cap_drops_call_and_errors() {
         let mut stream = test_stream();
         let huge = "x".repeat(crate::alphacode_provider_core::MAX_STREAM_TOOL_ARGUMENT_BYTES + 1);
-        stream.apply_tool_call_delta(0, Some("call_1"), Some("write"), Some(&huge));
+        stream.apply_tool_call_delta(0, Some("call_1"), Some("write"), Some(&huge), None);
         assert!(stream.tool_call_accumulators.is_empty());
         assert!(stream.dropped_truncated_tool_call);
     }

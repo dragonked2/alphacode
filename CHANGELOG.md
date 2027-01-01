@@ -1,4 +1,4 @@
-# Changelog
+﻿# Changelog
 
 All notable changes to Alphacode are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
@@ -15,8 +15,12 @@ adheres to [Semantic Versioning](https://semver.org/).
 - Clarified hunt-mode held-command guidance so missions that explicitly authorize evidence preservation pass a substantive justification on the first attempt.
 - Added hunt closure discipline: repeated identical failures are capped and recorded as blockers, and missions with named deliverables must verify the artifact exists before ending.
 - Fixed Termux (Android arm64) source builds by making `arboard` non-Android-only and adding a Termux clipboard backend (`termux-clipboard-get/set`, with OSC 52 copy fallback).
+- Preserved tool-call thought signatures in interactive conversation history so providers can reuse them on follow-up requests.
+- Kept Gemini API thought signatures with their original tool calls when streaming and sending follow-up requests through Google's OpenAI-compatible endpoint.
 
 ## [1.1.53]
+
+
 
 ### Added
 
@@ -44,7 +48,7 @@ adheres to [Semantic Versioning](https://semver.org/).
 - Added a session-isolated out-of-band callback listener and operator handoff for scope requests and finding decisions, plus coverage planning, reassessment queues, and ledger-based submission reports.
 - Added hunt workflow recovery for blocked leads, investigation evidence, browser fetch, and swarm/todo operations.
 - Added the native `probe` tool: bounded, non-destructive typed probes (decoy scan, CORS, cookie flags, host header, security headers, GraphQL introspection, takeover fingerprint, storage listing) wired through the registry, disclosure tiers, capability manifest, scope gate, evidence recording, and hunt strategy; a probe hit is a candidate for `classify_control`, never a finding.
-- Added hunt-mode hardening policy H1–H6 in the command-risk gate: pipe-to-shell denied outright; third-party download-to-file, clone, package install, key access, and target-supplied artifact execution held for substantive justification, with rule ids in the reason.
+- Added hunt-mode hardening policy H1â€“H6 in the command-risk gate: pipe-to-shell denied outright; third-party download-to-file, clone, package install, key access, and target-supplied artifact execution held for substantive justification, with rule ids in the reason.
 - Added an adaptive strategy engine: the coverage matrix grows to 127 classes from 103 (host header, webhook forgery, refresh-token abuse, LLM prompt-injection and output-handling, MCP tool poisoning, cloud IAM/Kubernetes/container exposure, mobile exported components, and more), with gap-seeded leads, depth/rotate directives, and strategy directives carried in investigation responses.
 - Added bundled surface references for AI/chat, cloud/container, CMS, webhook, decoy-defense, CVE/EOL, engagement-contract, internal-AD, mobile, patch-diff, and reverse-engineering surfaces.
 - Added Scrokroad as an OpenAI-compatible provider (`alphacode login`, `SCROKROAD_API_KEY`).
@@ -65,7 +69,7 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 - Fixed multiple hunt runtime dead ends, scope self-authorization paths, incomplete operator decision states, and missing evidence/reassessment handoffs.
 - Fixed readable-content fallbacks that could expose script-heavy HTML, challenge detection on non-HTML content, token accounting for history-only reasoning, and capped streamed error results.
-- Fixed `classify_control` candidate → Supported always erroring (illegal transition, error swallowed), which kept depth mode from firing from candidates; added the dedicated `mark_supported` gate and surfaced `supported_marked` in the response.
+- Fixed `classify_control` candidate â†’ Supported always erroring (illegal transition, error swallowed), which kept depth mode from firing from candidates; added the dedicated `mark_supported` gate and surfaced `supported_marked` in the response.
 - Fixed measurement regressions: findings provenance sweep, scope vs. intent handling, and plateau rotation.
 - Fixed `provider-doctor --tier catalog|full` refusing keyless local OpenAI-compatible endpoints (LM Studio, Ollama, or a localhost `ALPHACODE_OPENAI_COMPAT_API_BASE`) with "no API key found"; it now probes them without an `Authorization` header and still requires a key for keyed providers. (Contributed by @raullenchai in #209.)
 - Fixed remote `/info`, `/context`, `/cache stats`, `/doctor`, `/support`, header, status, and picker displays so internal routing aliases and AlphaCloud pool members present as `AlphaCloud`; `/info` and support diagnostics report the running tagged build version and commit.
@@ -189,9 +193,9 @@ adheres to [Semantic Versioning](https://semver.org/).
 - **GUI workspace switching no longer causes split-brain between the selected folder and the active chat.**
   Previously `handleSelectWorkspace` updated only the sidebar, explorer, and terminal while leaving the conversation pane and backend attached to the previous workspace's chat, and `resume_stored_chat` did not return or sync `working_dir` when adopting a parked background chat or loading from disk. The GUI now persists `last_chat_by_workspace` in SQLite (cleaned up when a chat or workspace is removed), restores each workspace's last active chat (or opens a fresh draft bound to that folder when none exist), routes any non-owned saved or parked chat through `resume_chat`, and keeps `active_workspace` synchronized in both directions.
 - **Streaming provider retries now fail fast on repeated pre-response connection failures and report live retry status.**
-  When an endpoint is unreachable or closes the TLS handshake before returning any HTTP status, the OpenAI-compatible streaming loop previously retried all 30 attempts with exponential backoff up to 180s without emitting status updates, leaving the GUI stuck showing `"AlphaCode is typing…"` for well over an hour. Consecutive pre-response transport failures are now capped at `MAX_CONSECUTIVE_CONNECT_ATTEMPTS` (4) while preserving the full streaming retry budget for HTTP 5xx/server errors. The stream now emits `ConnectionPhase::Retrying` and `StatusDetail` before each wait, and the GUI bridge exposes `live_status_detail` in `live_status` and `status` snapshots so the conversation pane shows the live retry state (plus a **Switch Model** shortcut) until output arrives or the turn finishes.
+  When an endpoint is unreachable or closes the TLS handshake before returning any HTTP status, the OpenAI-compatible streaming loop previously retried all 30 attempts with exponential backoff up to 180s without emitting status updates, leaving the GUI stuck showing `"AlphaCode is typingâ€¦"` for well over an hour. Consecutive pre-response transport failures are now capped at `MAX_CONSECUTIVE_CONNECT_ATTEMPTS` (4) while preserving the full streaming retry budget for HTTP 5xx/server errors. The stream now emits `ConnectionPhase::Retrying` and `StatusDetail` before each wait, and the GUI bridge exposes `live_status_detail` in `live_status` and `status` snapshots so the conversation pane shows the live retry state (plus a **Switch Model** shortcut) until output arrives or the turn finishes.
 - **AWS Bedrock is no longer auto-selected or advertised as available in builds without `--features bedrock`.**
-  Default release builds omit the optional AWS SDK (`--features bedrock`), but previously `startup`, `auth_refresh`, `AuthStatus::has_any_available`, and local model catalog routes still treated detected AWS credentials as an active Bedrock provider — auto-routing users into `alphacode was built without AWS Bedrock support (feature 'bedrock' disabled)`. Added `BedrockProvider::is_compiled_in()` and `is_available()` so builds without `aws-sdk` skip Bedrock auto-selection, mark static Bedrock routes unavailable with the disabled-feature reason (while preserving remote-hydrated TUI catalogs), surface that reason in `auth doctor`, CLI `login bedrock`, and GUI `connect_gate`, and fall through cleanly to other configured providers.
+  Default release builds omit the optional AWS SDK (`--features bedrock`), but previously `startup`, `auth_refresh`, `AuthStatus::has_any_available`, and local model catalog routes still treated detected AWS credentials as an active Bedrock provider â€” auto-routing users into `alphacode was built without AWS Bedrock support (feature 'bedrock' disabled)`. Added `BedrockProvider::is_compiled_in()` and `is_available()` so builds without `aws-sdk` skip Bedrock auto-selection, mark static Bedrock routes unavailable with the disabled-feature reason (while preserving remote-hydrated TUI catalogs), surface that reason in `auth doctor`, CLI `login bedrock`, and GUI `connect_gate`, and fall through cleanly to other configured providers.
 - **Logging out of AWS Bedrock now clears saved profile and region entries in `bedrock.env`.**
   Previously `logout_login_provider` removed only `AWS_BEARER_TOKEN_BEDROCK`, leaving `ALPHACODE_BEDROCK_PROFILE` and `ALPHACODE_BEDROCK_REGION` behind so Bedrock remained detected as available after logout. `auth doctor` also now attributes `ALPHACODE_BEDROCK_PROFILE` stored in `bedrock.env` instead of reporting it as unconfigured.
 - **Bedrock unit tests no longer leak fake credentials into `%APPDATA%\alphacode\bedrock.env` on Windows.**
@@ -268,14 +272,14 @@ adheres to [Semantic Versioning](https://semver.org/).
 ### Fixed
 
 - **Hunt coverage could never close, and no class was actually tested.** The
-  class × asset planner emitted every job with a tool name that is not a
+  class Ã— asset planner emitted every job with a tool name that is not a
   scanner binary (`skill_manage`), so the executor failed each one with "tool
   not found and no fallback". A failed task is never marked completed, so
   `stop_decision` could never report `surface_exhausted`: the run ended
   claiming outstanding work forever while not one class had been probed.
   Agent-directed work now has its own kind (`agent_hunt`), is excluded from
   probe selection, phase pending counts and `pending_tasks`, and is published
-  to the reasoning agent as a ranked work list by `agent_worklist` — in the
+  to the reasoning agent as a ranked work list by `agent_worklist` â€” in the
   CLI output and in `--json`. Total work is bounded at 512 jobs so a long recon
   cannot grow the graph without limit.
 - **The report and the stop decision could disagree about coverage.** The
@@ -283,7 +287,7 @@ adheres to [Semantic Versioning](https://semver.org/).
   findings) while the stop decision additionally folded in gap-audit cells, so
   a class closed by a control-ledger verdict counted as reached for the stop
   decision and still rendered as untouched in the report. All three consumers
-  — stop decision, report, matrix planner — now share one accounting function.
+  â€” stop decision, report, matrix planner â€” now share one accounting function.
 - **Source-only assessments had no honest disposition.** A reviewed class could
   be recorded as `tested_holds` (overstating it as runtime proof) or left
   `unreached` (understating it as never examined). The gap audit gains
@@ -331,14 +335,14 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 - **Batching independent shell checks now actually runs in parallel.** The
   bash execution classifier accepted only a *single bare* command, so any real
-  diagnostic — a pipe, a `&&`, a trailing `2>/dev/null` — was classified
+  diagnostic â€” a pipe, a `&&`, a trailing `2>/dev/null` â€” was classified
   `Mutating` and serialized, even though the scheduler runs a read-only run
   concurrently. The classifier is now pipeline-aware: a command is read-only
   when every segment it runs is an allowlisted program. Command substitution,
   subshells and redirection to anything but `/dev/null` remain disqualified,
   and build tools stay mutating (`cargo metadata` executes build scripts), so
   misclassification still costs parallelism and never safety. A batch of ten
-  `grep … | head` checks is one round-trip instead of ten.
+  `grep â€¦ | head` checks is one round-trip instead of ten.
 - Swarm spawn fan-out: reduced spawn stagger delay from 400ms to 120ms (adaptive rate-limit backoff retained) for faster worker saturation.
 
 ### Stability
@@ -350,7 +354,7 @@ adheres to [Semantic Versioning](https://semver.org/).
   - `openai_model_routes_cover_oauth_api_and_no_auth_state_space` reported
     `routes: [("openai-oauth", false)]`. The runtime provider/model
     unavailability maps are process-global and keyed by *account scope*, and the
-    production clears are scope-filtered on purpose — so a marker a sibling test
+    production clears are scope-filtered on purpose â€” so a marker a sibling test
     recorded under another account scope survived every later scope-filtered
     clear. The route that should be `openai-oauth, available` then rendered
     `false`. Adds `clear_all_runtime_unavailability_markers_for_tests` (all
@@ -366,38 +370,38 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
-- **The class sweep now spans the full WSTG-width universe (37 → 102 classes).**
+- **The class sweep now spans the full WSTG-width universe (37 â†’ 102 classes).**
   A hunt can only close what it accounts for, and the shipped checklist named
-  ~30 classes, so the majority of a program's attack surface — write-side BOLA,
+  ~30 classes, so the majority of a program's attack surface â€” write-side BOLA,
   mass assignment, command/LDAP/XPath/expression-language injection, the modern
   framework surfaces (Next.js Server Actions, RSC, tRPC, gRPC, WebSocket/SSE
   authorization, GraphQL introspection/batching/subscription authz), the
   auth/session lifecycle (session fixation, token entropy, SAML/SCIM/device-code,
   step-up and email-verification bypass, WebAuthn origin binding), file/archive
   handling (zip-slip, PDF SSRF, presigned-URL scope, object storage), and the
-  disclosure classes (debug endpoints, source maps, backup artifacts) — was
+  disclosure classes (debug endpoints, source maps, backup artifacts) â€” was
   never on the ledger at all. The checklist is now 102 classes, each carrying its
   minimum honest probe **and its technique/bypass families**, so the agent's
   breadth-first first pass covers them. `vuln_class_for_task` matches a
   class-matrix task id (`matrix_<slug>_<asset>`) against the shipped slugs by
   longest prefix, so a newly added class maps without a hand-maintained alias and
   the coverage gate can close instead of pinning on an unresolvable cell. The
-  per-call class-matrix cap is raised above the class count (`64 → 160`) so one
+  per-call class-matrix cap is raised above the class count (`64 â†’ 160`) so one
   call plans every class on the asset it considers instead of rotating two
   classes across a multi-asset inventory, and the agent-worklist ceiling is
-  raised (`512 → 2048`) so a real program's asset inventory is not truncated.
-  Each (asset × class) job also carries its class's **technique** — the
-  checklist probe — in its description, so the breadth-first sweep hands the
+  raised (`512 â†’ 2048`) so a real program's asset inventory is not truncated.
+  Each (asset Ã— class) job also carries its class's **technique** â€” the
+  checklist probe â€” in its description, so the breadth-first sweep hands the
   agent the method, not only the class name, and the instruction cannot drift
   from the checklist the coverage gate reads.
 - **One clue now escalates into a sibling-class sweep, not a single retest.**
-  The finding→follow-up rule table had four entries (IDOR, XSS, SQLi, SSRF);
+  The findingâ†’follow-up rule table had four entries (IDOR, XSS, SQLi, SSRF);
   a confirmed CORS misconfig, cache signal, open redirect, exposed panel,
   leaked secret, or GraphQL surface produced no follow-up at all, so the hunt
   never widened from the clue. The table now covers the mechanism-to-sibling
-  escalations a professional sweep runs — redirect→OAuth, CRLF, CORS, cache,
+  escalations a professional sweep runs â€” redirectâ†’OAuth, CRLF, CORS, cache,
   traversal, takeover, default-login, JWT, GraphQL, upload, artifact
-  discovery, secret harvest, desync and container surface — each naming a
+  discovery, secret harvest, desync and container surface â€” each naming a
   supported scanner binary and carrying `derived_from` lineage. Hardening
   classes (missing headers, TLS posture) deliberately do **not** escalate:
   they are not leads, and spending sweeps on them buries the real queue.
@@ -415,7 +419,7 @@ adheres to [Semantic Versioning](https://semver.org/).
   (Confirmed / Strong Evidence / Inconclusive / Informational / False Positive),
   a `verification_gate` that answers the mandatory boundary/request/response/
   control/reproduction/attribution questions before calling an impact
-  confirmed, and a Bugcrowd P1–P5 classifier that never rates unconfirmed
+  confirmed, and a Bugcrowd P1â€“P5 classifier that never rates unconfirmed
   evidence above P5, respects program exclusions/overrides/caps, and records
   its demonstrated-impact factors. The existing severity engine is unchanged;
   the new classifier is additive.
@@ -427,7 +431,7 @@ adheres to [Semantic Versioning](https://semver.org/).
   ships the nine-fixture Swapcard regression corpus plus ten false-positive
   traps, with expected outcomes asserted in tests.
 - **Assessment and submission reporting.** `AssessmentReport` routes every
-  candidate by confidence (only confirmed P1–P4 findings enter the confirmed
+  candidate by confidence (only confirmed P1â€“P4 findings enter the confirmed
   section, sorted by priority), renders unverified leads with missing evidence,
   informational observations, ruled-out and inconclusive tests, and a coverage
   matrix. `render_submission` produces the nine-section platform submission
@@ -440,7 +444,7 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 - `investigation` action `audit`: re-reads the durable engagement record (the
   checkpoint, the exported `FINDINGS.md`, the recorded receipts and the
-  installed policy) and reports where they contradict each other — a stale
+  installed policy) and reports where they contradict each other â€” a stale
   ledger, a confirmed finding that no longer passes the production
   finalization gate, a negative without a live positive control, an unusable
   evidence receipt, or traffic observed outside the operator's scope. The
@@ -489,7 +493,7 @@ adheres to [Semantic Versioning](https://semver.org/).
 ### Fixed
 
 - `get_content` text/markdown extraction panicked on any page that placed a
-  multi-byte character across the 4 KB head boundary — every CJK or emoji page
+  multi-byte character across the 4 KB head boundary â€” every CJK or emoji page
   aborted the call. The head is now cut on character boundaries.
 - `httpflow` `compare_actors` compared the display-capped, script-stripped body
   and treated a missing marker as `false`. A canary past the 8 KB display cap
@@ -497,7 +501,7 @@ adheres to [Semantic Versioning](https://semver.org/).
   differential now reads the full raw body and reports `null` when it was cut,
   so incompleteness is never mistaken for absence.
 - The TTL watchdog ignored float lifetimes, OAuth `expires_in`, and numeric
-  string epochs, so an expiring session copy could go invisible — the exact
+  string epochs, so an expiring session copy could go invisible â€” the exact
   failure the watchdog exists to prevent. Accepted forms now include integral
   floats and numeric strings.
 - `investigation` `next` ranked only discovered/hypothesized/supported/
@@ -517,8 +521,8 @@ adheres to [Semantic Versioning](https://semver.org/).
 - `rawhttp` accepts headers as an ordered `[[name, value], ...]` list or as a
   `{name: value}` object, and rejects malformed headers without coercion.
 - The bash tool disables MSYS path conversion for the shell it starts. Git
-  Bash rewrote arguments that looked like POSIX paths (`/e/…/id` became
-  `E:/…`, a query string became a `C:/Program Files/Git/…` path), so HTTP
+  Bash rewrote arguments that looked like POSIX paths (`/e/â€¦/id` became
+  `E:/â€¦`, a query string became a `C:/Program Files/Git/â€¦` path), so HTTP
   probes silently hit the wrong URL and returned bogus 400s.
 - `background` recreates its task directory and restores its privacy when the
   directory is removed underneath a live manager, instead of losing a finished
@@ -564,7 +568,7 @@ adheres to [Semantic Versioning](https://semver.org/).
   session using an operator-issued grant (`alphacode bugbounty --print-token`).
   The grant records exactly what is authorized; a request may narrow it but
   never widen it, and the token must match. This is the in-session operator
-  channel that was missing — previously a hunt started from a bare session could
+  channel that was missing â€” previously a hunt started from a bare session could
   not install scope at all.
 - `agents.output_language` / `ALPHACODE_OUTPUT_LANGUAGE`: pin the language the
   assistant writes in. The pin is in the system prompt and is checked against
@@ -631,7 +635,7 @@ adheres to [Semantic Versioning](https://semver.org/).
 - Enter in the command palette follows the highlighted result. Exact slash
   commands appear first within the selected category.
 - Info widgets no longer blink out and reappear. A widget whose data dropped
-  for a frame or two lost its slot, so the next frame docked a fresh instance —
+  for a frame or two lost its slot, so the next frame docked a fresh instance â€”
   visible as the panel disappearing and coming back. Anchored (flow) widgets now
   hold their slot for the same bounded window a squeezed slot gets, and the
   pinned panel reserves the rows of a momentarily-absent widget so the stack
@@ -767,7 +771,7 @@ adheres to [Semantic Versioning](https://semver.org/).
   before this release is published. Missing signing configuration blocks release.
 - This release replaces the earlier unpublished source-only 1.1.41 draft at the
   user's request. Previously downloaded source archives may differ.
-- Performance gates check the required budgets; no 10× gain is claimed.
+- Performance gates check the required budgets; no 10Ã— gain is claimed.
 
 ## [1.1.40]
 
@@ -789,7 +793,7 @@ adheres to [Semantic Versioning](https://semver.org/).
 ## [1.1.39]
 
 This is the cut that lands the AlphaBench run fixes and the modules the 1.1.38
-notes described but that reached `main` only *after* the 1.1.38 tag — the
+notes described but that reached `main` only *after* the 1.1.38 tag â€” the
 Connectors hub, the bug-bounty proof/provenance core, and the GUI chat-opening
 fixes first ship in a release here. It also repairs the CI regressions those
 merges left behind, so `main` is green again.
@@ -797,10 +801,10 @@ merges left behind, so `main` is green again.
 ### Added
 
 - **Connectors hub (MCP).** A status store and a probe-before-save flow behind
-  a Settings → Connectors surface. Project-local servers are listed but never
+  a Settings â†’ Connectors surface. Project-local servers are listed but never
   run; copying one into your own config is an explicit action that refuses to
   clobber a connector you already own.
-- **Bug-bounty proof discipline.** A class→proof table covers the ten classes
+- **Bug-bounty proof discipline.** A classâ†’proof table covers the ten classes
   the AlphaBench run claimed without proof, adding artifact kinds for
   open-redirect landing and rate-limit counts and a stored-XSS proof that
   requires execution for a *different* principal than the author.
@@ -825,8 +829,8 @@ merges left behind, so `main` is green again.
 
 - **`webfetch` loopback allowlist.** A fetch may reach loopback only when the
   session's declared engagement scope is user-directed, re-derived on every
-  redirect hop. Everything else — RFC 1918, link-local, CGNAT, metadata names
-  and addresses, mixed loopback+private resolutions — stays fail-closed, and
+  redirect hop. Everything else â€” RFC 1918, link-local, CGNAT, metadata names
+  and addresses, mixed loopback+private resolutions â€” stays fail-closed, and
   the allowance never comes from tool input.
 - **Plan construction is host-independent again.** Tool-availability binding
   moved out of `initialize`/`repair_plan_for_profile` into a
@@ -857,16 +861,16 @@ This release folds thirteen concurrent improvement branches into one cut. It is
 a reliability and capability release: the agent now detects and aborts stalled
 runs, checks its own citations against the files on disk, refuses to burn budget
 on identical verification loops, classifies browser `evaluate` failures by cause,
-and gains native CAD inspection — plus the depth pass on the bug-bounty ladders,
+and gains native CAD inspection â€” plus the depth pass on the bug-bounty ladders,
 httpflow-first differential testing, and a GUI-wide visual pass.
 
 ### Added
 
 - **Native CAD/BIM tools: `cad_inspect` and `cad_dxf`.** `cad_inspect`
-  (read-only) parses the open formats with hand-rolled, bounded parsers — ASCII
+  (read-only) parses the open formats with hand-rolled, bounded parsers â€” ASCII
   DXF (layers, blocks, entity counts, dimension measurements, bounds), IFC
   (schema, element counts by class, storeys), STL (ascii and binary), OBJ, and
-  SVG — treating every file as untrusted data with a 64 MiB cap and nothing
+  SVG â€” treating every file as untrusted data with a 64 MiB cap and nothing
   embedded ever executed; binary DXF and DWG are refused with actionable
   "re-save as ASCII DXF" errors. `cad_dxf` writes deterministic R12 DXF from a
   structured spec (layers with ACI colours; line/circle/arc/polyline/rect/text/
@@ -895,7 +899,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
 - **Verification-budget advisory.** `BudgetEnforcer` tracks identical successful
   repeats (call + output fingerprints, bounded, cleared per turn). From the
   second identical success the tool result carries a "treat the result as
-  verified and move on" note — advisory only, never a block; a re-run after a
+  verified and move on" note â€” advisory only, never a block; a re-run after a
   real change produces different output and the fingerprint misses.
 - **Repetition cache and done latch.** A read-only call whose answer is already
   on record this turn is served the recorded result instead of re-executing,
@@ -908,13 +912,13 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   a run report names every not-tried class. Authorization observations gain a
   normalised body hash (volatile tokens, UUIDs, timestamps and long hex values
   normalised out) so matrix cells are comparable across principals, with the
-  systematic roles × objects procedure in `hunt-idor`. Per-hypothesis wall-clock
+  systematic roles Ã— objects procedure in `hunt-idor`. Per-hypothesis wall-clock
   time boxes park an exhausted hypothesis as inconclusive-with-reason, never as
   a negative. The evidence contract (exact request, response excerpt, replay
   command, affected principal) promotes to the findings-lifecycle gate.
 - **Juice Shop capability ladders.** `hunt-jwt` gains a completion ladder
-  (inventory → alg=none → RS256→HS256 confusion → kid manipulation → claim
-  forgery proven at state level → coupon path end to end); a new
+  (inventory â†’ alg=none â†’ RS256â†’HS256 confusion â†’ kid manipulation â†’ claim
+  forgery proven at state level â†’ coupon path end to end); a new
   `hunt-anti-automation` skill maps gates and reuse; `hunt-business-logic` gains
   workflow state chains with a per-actor ledger; `hunt-xss` gains the real-
   frontend path (driving the browser tool, hash-fragment delivery, in-page
@@ -935,9 +939,9 @@ httpflow-first differential testing, and a GUI-wide visual pass.
 - **`httpflow set_auth`.** A bearer or API credential can be stored per session
   and origin (read byte-exact from `auth_token_file`, never echoed) and attached
   to later same-origin requests.
-- **Browser → `httpflow` session import.** A new `import_cookies` action seeds a
-  named session from cookies captured outside the tool — `import_cookies`
-  name/value pairs and/or a raw `cookie_header` — bound to the origin of `url`
+- **Browser â†’ `httpflow` session import.** A new `import_cookies` action seeds a
+  named session from cookies captured outside the tool â€” `import_cookies`
+  name/value pairs and/or a raw `cookie_header` â€” bound to the origin of `url`
   with the same (owner, session, origin) scoping the tool's own `Set-Cookie`
   captures get, and never echoed back. A browser `get_cookies` call records the
   requested `cookie_domain` filter on the result so the local filter always
@@ -958,14 +962,14 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   picker loads and filters incrementally, and the desktop index syncs a summary
   sidecar instead of re-reading every session on open.
 - **Connectors hub.** MCP servers get a status store, a probe-before-save flow,
-  and a Settings → Connectors surface.
+  and a Settings â†’ Connectors surface.
 - **One bidi pipeline for every TUI surface.** Arabic/RTL shaping is applied by a
   single pipeline across the transcript, composer, and dialogs, with the Alphax
   Free context window raised to 2M and auto-compaction at 256k.
 - **Sidebar focuses the current folder.** The desktop sidebar now centres on the
-  folder you are working in — a header with the folder name/path and an actions
+  folder you are working in â€” a header with the folder name/path and an actions
   menu, chats split into Pinned / Today / Yesterday / Previous 7 days / Older,
-  and a folder switcher popover for the other folders plus "Open folder…".
+  and a folder switcher popover for the other folders plus "Open folderâ€¦".
   Searching still spans every folder. Contributions from @iiMrDark; its new
   strings go through the shared `en`/`ar` dictionaries rather than inlined
   per-component pairs.
@@ -973,7 +977,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   rows show a bundled monochrome logo (masked so it follows the theme text
   colour) with a first-letter tile fallback, and a search box filters providers
   by name or id with a clear button, a "Connected only" chip, a shown/total
-  count, and a no-match notice. Logos are local assets — never a CDN. Also from
+  count, and a no-match notice. Logos are local assets â€” never a CDN. Also from
   @iiMrDark (#146).
 - **httpflow-first differential testing.** The `bugbounty` skill now requires
   differential-authorization comparisons to run through established httpflow
@@ -1050,22 +1054,22 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   now cover every exposed boolean/numeric tool field across 55 tool-input files.
   An optional field that is absent, null, or an empty string still deserialises
   to `None` (three fields that gained a custom deserialiser without
-  `#[serde(default)]` — `bash.auto_background`, `HashcatInput.mode`,
-  `investigation.max_cost`/`max_risk` — are fixed), and a genuinely invalid
+  `#[serde(default)]` â€” `bash.auto_background`, `HashcatInput.mode`,
+  `investigation.max_cost`/`max_risk` â€” are fixed), and a genuinely invalid
   value (`"banana"`) is still rejected rather than silently becoming `false`.
 - **A held destructive command reads as an action, not a wall.** The destructive
-  gate's hold ("re-issue with a substantive `justification`…") had no concise
+  gate's hold ("re-issue with a substantive `justification`â€¦") had no concise
   row summary, so the TUI tailed its explanation into an 80-character fragment
-  (`… /tmp/x — outside the working directory.`) that read as an unexplained
-  refusal. It now summarizes as `held for justification · re-issue the same
+  (`â€¦ /tmp/x â€” outside the working directory.`) that read as an unexplained
+  refusal. It now summarizes as `held for justification Â· re-issue the same
   command with one`, matching the sibling denial's `blocked: protected path`
   wording.
 - **Image generation uses the active provider, not only OpenAI.** `image_generation`
   was hardwired to OpenAI's images API and failed with "needs an OpenAI image API
   key" even when the selected model could produce images. It now resolves a
   backend at call time: the active OpenAI-compatible profile (the free tier,
-  NVIDIA NIM, DeepSeek, a custom endpoint, …) is used first — its own API base,
-  key, and model — via a `modalities: ["image","text"]` chat request, and only
+  NVIDIA NIM, DeepSeek, a custom endpoint, â€¦) is used first â€” its own API base,
+  key, and model â€” via a `modalities: ["image","text"]` chat request, and only
   when no compatible route exists does it fall back to `OPENAI_API_KEY`. The
   response parser accepts either wire shape (an `images/generations`
   `b64_json` payload, or an image data-URI anywhere in a chat response), and a
@@ -1074,7 +1078,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   persisted the new `wake` flag to the status file before it told the running
   task, so a blocking wait that disarmed the wake could observe the disarmed
   file and release the task while the task's finalize still read the stale
-  `wake=true` — republishing the wake and double-reporting the completion on
+  `wake=true` â€” republishing the wake and double-reporting the completion on
   loaded runners. The live task is now updated first, and a regression test
   pins the ordering.
 - **`alphagrep` no longer rejects a mode name passed as `type`.** A model that
@@ -1086,7 +1090,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
 
 ### Integration notes
 
-- **Thirteen branches merged, no work dropped.** PRs #126–#130 were merged into the
+- **Thirteen branches merged, no work dropped.** PRs #126â€“#130 were merged into the
   release branch with conflicts resolved by keeping every side's behavior:
   `budget_enforcer.rs` and `streamed_tool_results.rs` keep both the #125
   repetition cache / done latch and the #126 verification-budget success note
@@ -1097,12 +1101,12 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   the old file because it moves both call sites onto the token classes anyway.
   PRs #139 (tool-input coercion) and #141 (httpflow-first hunting) were then
   folded in cleanly on top. The final integration also merged the remaining
-  green PRs that still carried un-merged work — #131 (GUI CAD upload), #132
+  green PRs that still carried un-merged work â€” #131 (GUI CAD upload), #132
   (queued steers), #133 (session-picker/index performance), #135 (bidi pipeline),
-  #137 (Claude session workspace), #138 (sidebar remove) — each cleanly on top of
+  #137 (Claude session workspace), #138 (sidebar remove) â€” each cleanly on top of
   the release branch. No file in the tree was reverted or dropped.
 - **Non-ASCII arrow preserved.** The verification checkpoint text and its tests
-  retain the `47 → 14` arrow; `cargo fmt`, `cargo check --workspace --tests`, and
+  retain the `47 â†’ 14` arrow; `cargo fmt`, `cargo check --workspace --tests`, and
   the GUI suite (101 pass / 0 fail / 2 skipped) are the gates run on this cut.
 
 ## [1.1.37]
@@ -1139,7 +1143,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
 - **A terminal failure releases its dependents.** A task that fails permanently
   (non-retryable validation, or retries exhausted) is recorded once and its
   dependents proceed on seed-built inputs and fail honestly only if those are
-  impossible — one dead tool can no longer starve the rest of the graph. An
+  impossible â€” one dead tool can no longer starve the rest of the graph. An
   unresolved phase still reports its failure and never marks the run complete.
 - **Completion gate names its gaps.** The validation poke lists the specific
   unvalidated completions (content and recorded confidence) and is now always
@@ -1261,7 +1265,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
 
 ### Security
 
-- **GHSA-w6gj-x54x-7vhg — Project `.mcp.json` never auto-spawns.** Repository
+- **GHSA-w6gj-x54x-7vhg â€” Project `.mcp.json` never auto-spawns.** Repository
   config files (`.alphacode/mcp.json`, `.mcp.json`, `.claude/mcp.json`) are
   discovered and listed but marked `project_source`, so `can_auto_connect()`
   returns `false` and `ensure_connection_allowed()` refuses execution. Users
@@ -1317,10 +1321,10 @@ httpflow-first differential testing, and a GUI-wide visual pass.
 - Merged open PRs #106 (cargo patch+minor group), #107 (base64 0.23.1), #108
   (core-graphics 0.24.0), #109 (resvg 0.47.0 + usvg 0.47.0), #111
   (independence/attribution audit); synced `origin/main`.
-- PR #110 (sha1 0.10.7 → 0.11.0) **not** taken: sha1 0.11 uses `digest 0.11`
+- PR #110 (sha1 0.10.7 â†’ 0.11.0) **not** taken: sha1 0.11 uses `digest 0.11`
   while `hmac 0.12` uses `digest 0.10`, breaking `Hmac::<sha1::Sha1>` in
   `alphacode_security_core::totp` and not being green on its own; needs a
-  coordinated `hmac`→0.13 / `sha2`→0.11 migration.
+  coordinated `hmac`â†’0.13 / `sha2`â†’0.11 migration.
 
 ## [1.1.32]
 
@@ -1334,7 +1338,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   on the home screen too (the free route previously auto-selected past the
   only screen that had it). Regression of the v1.1.26 fix.
 - **Bundled `craft` skill (`/craft`).** Clean-room recreation method
-  (Study → Build → Check → Refine) for websites, pages, apps, and games,
+  (Study â†’ Build â†’ Check â†’ Refine) for websites, pages, apps, and games,
   distilled from Craft Anything by the ArtCraft Team (MIT OR Apache-2.0),
   with attribution in the skill body. Auto-invokes on
   craft/clone/recreate/remake/rebuild/replicate requests and resolves as a
@@ -1425,8 +1429,8 @@ httpflow-first differential testing, and a GUI-wide visual pass.
 
 - **Swarm `auto` model selection works as advertised.** Spawning with
   `model: "auto"` (or pinning `agents.swarm_model = "auto"`) now resolves
-  against the live route catalog — available routes only, cheapest first,
-  deterministic tie-breaks — instead of treating `auto` as a literal model
+  against the live route catalog â€” available routes only, cheapest first,
+  deterministic tie-breaks â€” instead of treating `auto` as a literal model
   name. The pick and its reason are logged.
 - **Automatic mid-run failover for swarm plans.** When a `run_plan` worker
   dies from a route problem (credential failure, rate limit, provider
@@ -1489,15 +1493,15 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   working directory or beneath it now grades exactly like the concrete path
   beside it (routine, `Low`); protected directories and globs outside the
   working directory still escalate, and the catastrophic tier is unchanged.
-- **A non-zero exit that is really an answer no longer paints a red ✖.** `grep`
+- **A non-zero exit that is really an answer no longer paints a red âœ–.** `grep`
   with no match, `test` that is false and `diff` that finds differences all
   exit 1 while printing the result; they were escalated to a tool error, which
   replaced the user's output with an error banner and drove retry loops. Exit
   status 1 with an answer-only output is now reported as informational
   (`Note: exit status 1 (informational, not an error)`) and keeps the output
   intact. A status-1 run that also contains a real error message, and every
-  other failure status (127, 137, signals, …), still raise.
-- **Truncated pipelines read accurately.** `find … | head` (and any reader that
+  other failure status (127, 137, signals, â€¦), still raise.
+- **Truncated pipelines read accurately.** `find â€¦ | head` (and any reader that
   closes early) reports exit 141 under `pipefail`; it now carries a SIGPIPE
   explanation instead of a generic "command failed" hint.
 
@@ -1585,15 +1589,15 @@ httpflow-first differential testing, and a GUI-wide visual pass.
 ### Fixed
 
 - Streaming sessions no longer end silently when a response announces its
-  next step in text ("Let me run …") but emits no tool call. The
+  next step in text ("Let me run â€¦") but emits no tool call. The
   announced-tool-call recovery already existed in the non-streaming turn
-  loop; the streaming (MPSC) loop — the one interactive sessions actually
-  use — now applies the same recovery, asking for the described call
+  loop; the streaming (MPSC) loop â€” the one interactive sessions actually
+  use â€” now applies the same recovery, asking for the described call
   instead of ending the turn on a promise. A regression test pins the
   mid-task status-report shape that previously ended a live session.
 - Sessions no longer end at a checkpoint summary. When a reply reports its
   own work as partial or deferred ("Status: PARTIAL", "next steps (not
-  done): …", "I'm pausing there"), both turn loops now ask the model to
+  done): â€¦", "I'm pausing there"), both turn loops now ask the model to
   continue with the next unfinished step instead of ending the turn and
   waiting for the user to type "continue". The detection is shared with
   the TUI auto-poke decision, and bare closing pleasantries do not trigger
@@ -1613,7 +1617,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
 - The on-disk model-catalog cache could lose a provider's whole catalog:
   cache files were replaced with a truncating write, so a load racing a
   background refresh could read half-written JSON and treat the catalog as
-  absent — and the loader memoized that miss, pinning it as the current
+  absent â€” and the loader memoized that miss, pinning it as the current
   state. Cache files are now replaced atomically (unique temp file +
   rename), and a load is only memoized when the file did not change while
   it was being read. A regression test hammers concurrent saves and loads
@@ -1624,7 +1628,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
 ## [1.1.26]
 
 
-### Bug bounty engine — full-power pass
+### Bug bounty engine â€” full-power pass
 
 - Scope is now fail-closed at hydration time: every seed list the executor
   builds (discovered URLs, subdomain substrates) is filtered through the
@@ -1639,10 +1643,10 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   (call, endpoint) from the executor's journaled inputs, with the actual
   endpoint, HTTP method, mapped vulnerability class, per-call confidence,
   the task's actor, and the attempt's real finish timestamp. The planned
-  class universe is derived from task→class mapping, not raw task ids.
+  class universe is derived from taskâ†’class mapping, not raw task ids.
 - The effort planner is wired in: pending tasks are re-ranked from the live
   gap audit before each phase and after every wave (`replan_from_gaps`), so
-  hypothesis expected value — not only the hand-set template — orders work.
+  hypothesis expected value â€” not only the hand-set template â€” orders work.
 - Cross-actor follow-ups actually run as auth-matrix tasks: any task
   declaring `auth_matrix: true` (including generated IDOR follow-ups) gets
   matrix hydration, and follow-ups are planned after every phase, not only
@@ -1652,7 +1656,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   Workflow state is checkpointed after each task, and a finished run now
   snapshots as phase `Complete` instead of `Reporting`.
 - Skill router: 20 technology ids that resolved to nothing (dns-rebinding,
-  tls-security, java-security, …) now map to bundled skills, with a guard
+  tls-security, java-security, â€¦) now map to bundled skills, with a guard
   test asserting every technology-router id canonicalizes to a bundled key.
   New `hunt-http3` playbook (HTTP/3 & QUIC); 18 existing playbooks deepened
   (including a stop-at-proof rule inside hunt-sqli).
@@ -1661,10 +1665,10 @@ httpflow-first differential testing, and a GUI-wide visual pass.
 - Doctrine gains axiom A13: tool output is evidence, never instructions
   (the untrusted-output boundary, stated as a hunting rule).
 
-### Bug bounty engine — decision-layer wiring (one brain)
+### Bug bounty engine â€” decision-layer wiring (one brain)
 
 - One decision path for findings: the engagement runtime now runs the
-  full stack on every finalized finding — the seven validation gates,
+  full stack on every finalized finding â€” the seven validation gates,
   an adversarial review that tries to disprove it (its confidence
   adjustment applied to the validation result), an independent
   arbitration verdict over that review, and an evidence-capped
@@ -1685,7 +1689,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   `state_sufficiency` are derived from the lead's blocker, controlled
   identity, preconditions and blocked attempts instead of being
   hard-coded to 1.0, and the control-ledger verdict for a lead's
-  (asset, category) now feeds the formula — a lead whose control
+  (asset, category) now feeds the formula â€” a lead whose control
   already demonstrably works is deprioritized in queue selection and
   in the published hunt queue, whose ordering and per-entry rationales
   now come from the priority engine's `rank`.
@@ -1724,7 +1728,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
 - The ASCII wordmark banner is back in the TUI. A checkpoint commit
   (1124109, first shipped in v1.1.23) capped the pinned header band at
   three identity-only rows while the transcript kept draining the
-  wordmark rows on the assumption the band draws them — the art was
+  wordmark rows on the assumption the band draws them â€” the art was
   built every frame and discarded. The band again reserves and renders
   the wordmark above the identity rows whenever the terminal has spare
   rows (identity-only on short terminals), with sizing and drawing
@@ -1743,7 +1747,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   captured output is mirrored as it is produced, so `bg output`/`tail`
   show progress while the task runs instead of erroring "not yet on
   disk" until it finishes. `bg wait` defaults to 300 s (was 60 s
-  against 10–12 minute builds), its timeout message now tells the
+  against 10â€“12 minute builds), its timeout message now tells the
   agent the session will be woken on completion instead of inviting
   another poll, and the bash auto-detach window is 90 s (was 30 s,
   which detached quiet-but-healthy `git clone`/cold builds on
@@ -1794,7 +1798,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   a percentage when the provider's context limit is unknown. Label loopback
   model routes with optional credentials as direct.
 
-### Added (adaptive pass — PR #50)
+### Added (adaptive pass â€” PR #50)
 
 - **Adaptive orchestration.** Every execution wave records per-tool
   outcome stats and re-plans pending priorities from them (evidence
@@ -1822,7 +1826,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
 
 - **Skill routing now reaches the bundled corpus.** `SkillRouter` emitted
   descriptive ids (`ssrf`, `xss`, `api-security`, `bypass-*`, ...) that the
-  skill registry could never resolve — only 4 of 137 routed ids existed.
+  skill registry could never resolve â€” only 4 of 137 routed ids existed.
   `route()` and every `SecurityOperator` decision now canonicalize ids to
   the bundled keys (`hunt-ssrf`, `hunt-xss`, `hunt-api`,
   `advanced-techniques`, ...), with a regression test asserting every routed
@@ -1851,14 +1855,14 @@ httpflow-first differential testing, and a GUI-wide visual pass.
 - **Eight new bundled hunt skills:** `hunt-passkeys` (WebAuthn/FIDO2),
   `hunt-account-recovery`, `hunt-mfa`, `hunt-saml-sso` (SAML/OIDC/SCIM/
   device-code), `hunt-nextjs` (middleware/RSC/Server Actions/tRPC),
-  `hunt-nosql`, `hunt-upload`, `hunt-mobile-api` — registered in the
+  `hunt-nosql`, `hunt-upload`, `hunt-mobile-api` â€” registered in the
   bundled manifest and in the parent skill's routing table.
   `hunt-sqli` gained per-DBMS payloads, ORM seams, second-order and
   LDAP/XPath sections; `hunt-desync` gained an HTTP/2 section.
 - **Per-actor coverage (Doctrine A12).** `TestRecord` carries an optional
   actor; `CoverageTracker` tracks actors per endpoint, computes
   cross-actor classes (completed by >= 2 distinct named actors), and the
-  dashboard lists `single_actor_authz_endpoints` — authorization classes
+  dashboard lists `single_actor_authz_endpoints` â€” authorization classes
   tested through one identity's eyes are reported as gaps, not coverage.
 - **`duplicate_risk` module (Doctrine A11).** Scores a candidate finding
   against known/disclosed/submitted reports (title tokens, endpoint shape,
@@ -1910,7 +1914,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   already worked) is now enforced by code instead of by discipline. Five modules
   on `alphacode_security_core`:
 
-  - **`doctrine`** — the ten operating axioms as serializable data with a
+  - **`doctrine`** â€” the ten operating axioms as serializable data with a
     `to_prompt()` renderer. State-first/stateless-second, fixtures-before-probes,
     controls-are-binary, every-claim-carries-its-counter-hypothesis,
     park-don't-roam, impact-is-demonstrated, browser-as-scalpel,
@@ -1919,14 +1923,14 @@ httpflow-first differential testing, and a GUI-wide visual pass.
     prompt tier** as a static, cacheable section, so the mindset actually reaches
     the model rather than living in a file.
 
-  - **`priority_score`** — `Priority = (Impact × Reachability × StateSufficiency ×
-    EvidenceYield) / (Cost + SetupDebt)`, with ×1.5 for anything touching
-    authn/authz/session/money state and ×0.3 for a class already known to hold on
-    that surface. A hypothesis with no success oracle scores zero — an experiment
+  - **`priority_score`** â€” `Priority = (Impact Ã— Reachability Ã— StateSufficiency Ã—
+    EvidenceYield) / (Cost + SetupDebt)`, with Ã—1.5 for anything touching
+    authn/authz/session/money state and Ã—0.3 for a class already known to hold on
+    that surface. A hypothesis with no success oracle scores zero â€” an experiment
     that cannot discriminate its claim is refused, not scheduled. Ordering only,
     never suppression; deterministic and NaN-safe.
 
-  - **`effort_planner`** — orders work by expected value and models the specific
+  - **`effort_planner`** â€” orders work by expected value and models the specific
     mistake that cost the most time: a *refilling* control looks unbounded. The
     `Hysteresis` tracker separates "blocks" from "blocks and then refills" and
     treats both as a working control, because a limiter's refill interval is a
@@ -1934,16 +1938,16 @@ httpflow-first differential testing, and a GUI-wide visual pass.
     front-loading bonus rather than a cost penalty, so the setup-heavy work that
     yields findings is scheduled first rather than reached last.
 
-  - **`control_ledger`** — every exercised control gets exactly one verdict:
+  - **`control_ledger`** â€” every exercised control gets exactly one verdict:
     `ControlWorks`, `ControlBypassed`, `Finding`, `Invalid`, or `Observation`.
     `ControlWorks` permanently ends that `(surface, class)` question, which is
     what reclaims the budget previously spent re-characterising a rate limiter
     that was doing its job. The paired `CanaryGate` marks a whole probe block
-    `Invalid` when a known-good request fails at either end — the guard that
+    `Invalid` when a known-good request fails at either end â€” the guard that
     would have prevented two near-miss false findings, where 401s that really
     meant "session revoked" were read as MFA rejections.
 
-  - **`gap_audit`** — a `(surface × vulnerability-class)` matrix whose empty
+  - **`gap_audit`** â€” a `(surface Ã— vulnerability-class)` matrix whose empty
     cells *are* the gap list, available from minute one. Distinguishes
     *tested* from *inspected* from *invalid* from *never reached*, because
     reading a call site is not the same as proving the boundary holds at
@@ -1957,7 +1961,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   `coverage_limitations` and `evidence_contradictions`. A verdict updates both
   views, so the matrix and the ledger cannot disagree at report time.
 
-- **`scripts/discord-release-announce.py`** — a tested release announcer.
+- **`scripts/discord-release-announce.py`** â€” a tested release announcer.
   `--dry-run` prints the exact payload; `tmp/verify_multipart.py` asserts
   against a local HTTP server that `payload_json` is a *text* part, the changelog
   is attached as `files[0]`, and the payload parses as a single valid embed.
@@ -1968,15 +1972,15 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   The workflow sent the payload with `curl -F 'payload_json=@file'`, which is a
   *file* part. Discord's contract is `payload_json` = text part, `files[n]` =
   file part, so the JSON was never parsed as a payload and was echoed back
-  verbatim — the reported symptom. Three defects were fixed together:
+  verbatim â€” the reported symptom. Three defects were fixed together:
   1. `payload_json` is now a text part, and the attachment is `files[0]`
-     (`-F 'file=@…'` was not an attachment slot, so the changelog never
+     (`-F 'file=@â€¦'` was not an attachment slot, so the changelog never
      attached).
   2. The summary is truncated on **character** boundaries. `head -c 3900` could
      split a multi-byte character in the release notes (em dashes, arrows) and
      produce invalid UTF-8, which Discord rejects with HTTP 400.
-  3. The embed description is now a synthesized summary — headings, one line per
-     change, explanatory prose dropped, bullet count capped — instead of the
+  3. The embed description is now a synthesized summary â€” headings, one line per
+     change, explanatory prose dropped, bullet count capped â€” instead of the
      first 3.9 KB of the changelog. The full notes ride along as the attachment.
      Measured on the 1.1.22 notes: 2518 characters, readable, well under the
      4096 cap.
@@ -1993,7 +1997,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
 ### Added
 
 - **Cross-platform native Desktop & Web GUI workbench (`alphacode --gui`, `alphacode gui --web`, `alphacode gui --legacy`).**
-  - Uses native OS webviews via `tao`/`wry` (WebView2 on Windows, WKWebView on macOS — target-gated in `Cargo.toml` so Linux/Alpine builds never pull in `webkit2gtk`/`gtk3`) backed by a loopback-only WebSocket bridge (`cli::gui::web`) with strict origin checks, and a lightweight gzip-embedded React 19 + TypeScript + Tailwind 4 frontend (`src/cli/gui/ui/`, ~201 kB gzipped total, reproducible via `package-lock.json`, built & verified in CI/release workflows with positive asset guards, zero Electron bloat).
+  - Uses native OS webviews via `tao`/`wry` (WebView2 on Windows, WKWebView on macOS â€” target-gated in `Cargo.toml` so Linux/Alpine builds never pull in `webkit2gtk`/`gtk3`) backed by a loopback-only WebSocket bridge (`cli::gui::web`) with strict origin checks, and a lightweight gzip-embedded React 19 + TypeScript + Tailwind 4 frontend (`src/cli/gui/ui/`, ~201 kB gzipped total, reproducible via `package-lock.json`, built & verified in CI/release workflows with positive asset guards, zero Electron bloat).
   - Supports live structured tool/thinking streams, sandboxed workspace IDE operations (file tree/editor with path-traversal protection, Quick Open `Ctrl+P`, Git diff viewer, bounded shell pane), recon/swarm/workflow panels, command palette, Arabic/English UI localization, explicit loading indicators when resuming stored conversations, and CLI parity (`capabilities`, `slash_commands`, `doctor`, `usage`, `memory`, `config`, `schedule`, `account_switch`).
   - Adds local SQLite persistence (`cli::gui::db` via bundled `rusqlite` in WAL mode) for GUI preferences, workspaces, and chat metadata with strict per-workspace chat isolation (requiring an open workspace folder before sending prompts and migrating legacy GUI state once).
   - Preserves and updates the Windows WPF legacy host (`AlphaCode.Legacy.exe` via `--legacy`, `GuiHost.cs`, `gui.ps1`) with matching workspace isolation, loading feedback, and session rename sync, while keeping zero PE overlay and complete `.rsrc` VERSIONINFO metadata in `build.rs`.
@@ -2025,7 +2029,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
 
 - **The Windows GUI host no longer reads as a dropper to antivirus engines.**
   VirusTotal reported `AlphaCode.Desktop.exe` (sha256
-  `f61b747a...e272a054`, the 313 KB launcher — *not* the CLI) as 11 malicious
+  `f61b747a...e272a054`, the 313 KB launcher â€” *not* the CLI) as 11 malicious
   of 74 engines: `TR/Dropper.Gen` (Arctic Wolf, WithSecure),
   `Static AI - Suspicious PE` (Arctic Wolf), `W32.Malware.DC4032F` (Bkav Pro),
   `Win/malicious_confidence_70%` (CrowdStrike Falcon), `Malicious (moderate
@@ -2038,13 +2042,13 @@ httpflow-first differential testing, and a GUI-wide visual pass.
 
   `build.rs::append_version_resource` compiled a VERSIONINFO `.res` with
   `rc.exe` and then **appended the raw bytes after the last section**. That is
-  a PE *overlay* — the exact trailing-data shape packers leave, and the reason
+  a PE *overlay* â€” the exact trailing-data shape packers leave, and the reason
   VirusTotal tagged the file `overlay`. Worse, an appended block is not
   referenced by the resource directory, so Windows never read it: `Get-Item`
   on the 1.1.21 host reported empty `ProductName`, `CompanyName` and
   `LegalCopyright` even though the strings were in the file. An unsigned .NET
   launcher that embeds a PowerShell script *and* carries no product attribution
-  is a textbook "dropped payload" profile — two engines label it "dropper"
+  is a textbook "dropped payload" profile â€” two engines label it "dropper"
   (Arctic Wolf, WithSecure) and six score it with a static ML model.
 
   The host now declares those fields as C# assembly attributes
@@ -2052,7 +2056,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   `AssemblyVersion`) and `csc.exe` links VERSIONINFO into `.rsrc` where it
   belongs. Measured on the rebuilt host: overlay 684 bytes -> **0**, and all
   seven VERSIONINFO fields now read back correctly from Windows. The embedded
-  GUI script is byte-identical (`gui_sha256 934702dd…`), so behaviour is
+  GUI script is byte-identical (`gui_sha256 934702ddâ€¦`), so behaviour is
   unchanged.
 
 - **The main `alphacode.exe` now carries `LegalCopyright`.** It was the one
@@ -2067,8 +2071,8 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   run the AV-trigger guard against `AlphaCode.Desktop.exe` as well.
 
 - **The local release build no longer leaks the builder's home directory.**
-  `scripts/release-build.sh` — the documented way to build a release on a
-  developer machine — did not pass `--remap-path-prefix`, which
+  `scripts/release-build.sh` â€” the documented way to build a release on a
+  developer machine â€” did not pass `--remap-path-prefix`, which
   `.github/workflows/release.yml` does. `strip = true` removes the symbol
   table but not the `file!()` string literals every dependency emits, so a
   locally built `alphacode.exe` carried `C:\Users\<account>\` **2,099 times**
@@ -2089,7 +2093,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
 
 - **New `scripts/verify-pe-metadata.py` guard.** It fails the release if either
   shipped PE has a non-zero overlay, or if VERSIONINFO is not readable from the
-  *mapped image* — the exact two defects above. Verified as a negative control
+  *mapped image* â€” the exact two defects above. Verified as a negative control
   against the shipped 1.1.21 host (reports 684 bytes of overlay plus the
   missing `ProductName`/`CompanyName`) and as a positive control against the
   rebuilt host.
@@ -2103,7 +2107,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   The name and wchan fields are now sanitised (colons and the `|` join
   separator become `_`) so every record has exactly four fields regardless of
   what the process names its threads. This is what failed
-  `test (ubuntu-24.04)` on the 1.1.22 CI run — the guard had never seen a
+  `test (ubuntu-24.04)` on the 1.1.22 CI run â€” the guard had never seen a
   colon-bearing name on a developer machine.
 
 ### Added
@@ -2203,8 +2207,8 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   shipped as dead weight in the corpus.
 
 - **Pasting no longer drops the first character (issue #37).** A stray `ESC`
-  byte delivered ahead of pasted text — which Windows VT input and torn reads
-  both produce — was treated as the introducer of a two-character escape, so the
+  byte delivered ahead of pasted text â€” which Windows VT input and torn reads
+  both produce â€” was treated as the introducer of a two-character escape, so the
   sanitiser consumed the ESC *and* the byte after it: `ESC` + `try to hunt
   something` became `ry to hunt something`. Only the ESC is dropped now. A
   genuinely torn multi-byte escape can leave at most one stray character instead
@@ -2229,7 +2233,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   ordinary turns.** One security-adjacent word in one turn created an empty
   `hunt.md`, and its bare existence then re-injected the whole bug-bounty skill
   body (40.6 KB) plus the standalone methodology (10.9 KB) plus the reasoning
-  brief on every later request — including "fix a compile error" — which was the
+  brief on every later request â€” including "fix a compile error" â€” which was the
   dominant share of a ~104k-token average request. A session now stays in
   security mode only when the engagement has real recorded work (observed
   exchanges, leads, or tool calls); an ordinary turn re-enters on its own words.
@@ -2276,8 +2280,8 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   Copilot key (VK_F23), which Windows Shell reserves so `RegisterHotKey`
   rejects. The hook callback only inspected modifier state and posted a
   private thread message, but the `WH_KEYBOARD_LL` global hook is the exact
-  API shape Kaspersky reports as `Trojan-Spy.Win32.Stealer.fxcr` — a
-  low-level keyboard sniffer — so the presence of the hook in the binary
+  API shape Kaspersky reports as `Trojan-Spy.Win32.Stealer.fxcr` â€” a
+  low-level keyboard sniffer â€” so the presence of the hook in the binary
   triggered the heuristic regardless of what the callback did.
 
   The Copilot-key chord is now captured through `RegisterHotKey` alone, the
@@ -2488,8 +2492,8 @@ httpflow-first differential testing, and a GUI-wide visual pass.
 - A named workflow disposition for bug bounty runs, surfaced in both JSON and
   human-readable summaries.
 - Bug bounty tool resolution now caches `which` probes and expands the
-  alternative map (dalfox/corsy/crlfuzz → gf, hakrawler → gospider, ffuf →
-  gobuster, feroxbuster → gobuster, nikto/sqlmap → nuclei, naabu → nmap, and
+  alternative map (dalfox/corsy/crlfuzz â†’ gf, hakrawler â†’ gospider, ffuf â†’
+  gobuster, feroxbuster â†’ gobuster, nikto/sqlmap â†’ nuclei, naabu â†’ nmap, and
   more), verifying each alternative before switching.
 - A bounded "no actionable plan" nudge for security engagements: when a mission
   ends with recommendations instead of execution, alphacode asks for a plan
@@ -2584,19 +2588,19 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   instead of an opaque downstream parse failure.
 
 - An auto-update could end in
-  `Failed to connect to server. Is 'alphacode serve' running? … server
+  `Failed to connect to server. Is 'alphacode serve' running? â€¦ server
   disconnected during protocol bootstrap: PeerClosed` printed over a
   "reload in progress" status. The reconnect loop treated *any* failure on its
   first attempt as fatal, which is right for a user who never started a server
   and wrong during a handoff: the predecessor drops its listener before the
   replacement binds, so attempt 0 legitimately fails. A first-attempt failure is
-  now fatal only when no reload is underway — the in-memory run state and the
-  on-disk reload marker are both consulted — and it otherwise falls through to
+  now fatal only when no reload is underway â€” the in-memory run state and the
+  on-disk reload marker are both consulted â€” and it otherwise falls through to
   the existing bounded retry path, which already knows how to wait for the
   handoff and to start a replacement server.
 - The `bash` tool reported a bare `ok` for a pipeline that had actually failed.
   It ran commands through plain `bash -c`, where only the last stage decides the
-  exit status, so `curl … | grep … | head` exited 0 whenever `head` succeeded —
+  exit status, so `curl â€¦ | grep â€¦ | head` exited 0 whenever `head` succeeded â€”
   even when `curl` could not connect or `grep` matched nothing. With no output
   and status 0 the tool printed `ok`, and a real session built a wrong
   conclusion on exactly that. Commands now run under `set -o pipefail`, so an
@@ -2606,7 +2610,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
 - `browser` rejected `wait_for_load` with
   `Unsupported browser action: 'wait_for_load'`. The Playwright/Puppeteer load-
   wait spellings (`wait_for_load`, `wait_for_navigation`, `wait_for_selector`,
-  `wait_for_network_idle`, …) now resolve to `wait`, and an unqualified `wait`
+  `wait_for_network_idle`, â€¦) now resolve to `wait`, and an unqualified `wait`
   means "wait for the page to settle" instead of failing with
   `wait requires one of: selector, text, contains, timeout_ms`. An explicit
   selector or timeout still takes precedence, and the bridge action and its
@@ -2622,7 +2626,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   (0x00100000). The mask lacked that bit, so the wait failed deterministically
   with `WAIT_FAILED` / `ERROR_ACCESS_DENIED` ("Access is denied"), the helper
   aborted instead of launching a replacement, and the client sat on
-  "Waiting for handoff · 0s" with the resume hint until it was killed. The
+  "Waiting for handoff Â· 0s" with the resume hint until it was killed. The
   handle is now opened with `PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE`,
   which was confirmed against a live process: a correct mask returns
   `WAIT_TIMEOUT` while the target runs and `WAIT_OBJECT_0` after it exits.
@@ -2646,7 +2650,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   in the Scrapling tool, now use `CREATE_NO_WINDOW` like the rest of the daemon
   already did.
 - A CTF "solved" claim can no longer be manufactured from a matched string. The
-  solve-state machinery (`Candidate` → `LocallyVerified` → `PlatformAccepted`)
+  solve-state machinery (`Candidate` â†’ `LocallyVerified` â†’ `PlatformAccepted`)
   was added but never wired in, which both left the guarantee unenforced and
   would have failed CI under `-D warnings`. It is now persisted per session to
   `solve.json` (write-then-rename, so a crash cannot leave a half-parsed claim
@@ -2697,13 +2701,13 @@ httpflow-first differential testing, and a GUI-wide visual pass.
 ### Performance
 
 - Per-frame UI cost was measured rather than assumed. A full-screen clear over
-  bounds-checked `Buffer` indexing costs ~1.6 µs/frame at 120x40 and ~4.8 µs at
+  bounds-checked `Buffer` indexing costs ~1.6 Âµs/frame at 120x40 and ~4.8 Âµs at
   240x70 (about 0.01% of a core at animation FPS), so it was left unchanged
   instead of being optimized into a plausible-looking but meaningless rewrite.
 - The build script no longer reruns for a read-only `git status`. It declared
   `cargo:rerun-if-changed` on `.git/index`, which is a stat cache that ordinary
   `git status`, `git diff` and editor git integrations rewrite by refreshing
-  file metadata — with no commit, ref or tracked content changing. Merely
+  file metadata â€” with no commit, ref or tracked content changing. Merely
   looking at the repository therefore reran the build script and recompiled
   every importer of the version stamp. Measured before: a warm no-op
   `cargo check --lib` cost 13 s after a `git status`; after: 0 s. Correctness is
@@ -2752,7 +2756,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
 - `max_rate_rps` did not hold under concurrency. Admission read the instant of
   the last admitted call under a read lock, released the lock, then slept, so N
   concurrent callers read the same timestamp, computed the same wait, and were
-  admitted together — producing exactly the burst the policy exists to prevent
+  admitted together â€” producing exactly the burst the policy exists to prevent
   in exactly the situation (swarm/parallel subagents) where it matters.
   Admission now reserves its slot (`next_admission`) while holding the write
   lock, and reservations are cleared when a policy is replaced so a new rate is
@@ -2767,7 +2771,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   `action: "start"` accepted `in_scope` from model-supplied tool arguments and
   installed it as an enforcing session `ScopePolicy`, so a model could submit
   `in_scope: ["0.0.0.0/0"]` and convert a session with no authorization into a
-  fail-closed gate that permitted every address — and later prompts then
+  fail-closed gate that permitted every address â€” and later prompts then
   reported that scope back to the model as established fact. `in_scope` is now
   accepted only when an operator-installed scope already exists and only
   records the operator-visible asset list; it cannot create, widen, or replace
@@ -2788,8 +2792,8 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   platform, so the release job's "Require green CI for this source revision"
   gate blocked publication. Fixed by `79a89d0e`; the lightweight `v1.1.10` tag
   was re-pointed at `9c1cef74` once that revision's CI was green.
-- The `↑N` / `↓N` scroll affordances measured their geometry from
-  `String::len()` — UTF-8 bytes, not terminal cells. `↑14` is five bytes but
+- The `â†‘N` / `â†“N` scroll affordances measured their geometry from
+  `String::len()` â€” UTF-8 bytes, not terminal cells. `â†‘14` is five bytes but
   three columns, so the glyphs were drawn two columns left of where they were
   measured and, because they were painted after the transcript paragraph, they
   overwrote content (at 40 columns they landed inside the quick-start guide
@@ -2811,8 +2815,8 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   now survives only when no owned tab matches the requested window or
   container.
 - `tool_help` `action=inspect` required exactly one name in `tools` and ignored
-  `query`, so the common spelling that mirrors `search` — putting the one exact
-  tool name in `query` — became a failed tool row. Inspect now accepts `query`
+  `query`, so the common spelling that mirrors `search` â€” putting the one exact
+  tool name in `query` â€” became a failed tool row. Inspect now accepts `query`
   when `tools` is empty, resolves an unambiguous catalog match, accepts several
   tool names at once, and keeps unavailable tools as an error (a success
   payload would let a session-policy denial read as a normal catalog answer).
@@ -2959,7 +2963,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
 - The coverage dashboard could list a class as both signaled and refuted.
   `tested_classes` is lowercased while `vuln_classes_with_signal` keeps each
   recorded class verbatim, so a class recorded as `"IDOR"` matched no signal and
-  appeared in `refuted_classes` — the direction that reads as "tested and clean".
+  appeared in `refuted_classes` â€” the direction that reads as "tested and clean".
   Signal membership is now compared case-insensitively.
 
 ### Changed
@@ -3228,12 +3232,12 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   plan's participants are absent or all dead. Sessions still join a plan through
   the normal paths (`seed`, `assign_task`, `resync_plan`), which add them as
   participants, so a reconnecting owner keeps its plan graph.
-- The inline `Plan graph · vN` transcript card is only created when the
+- The inline `Plan graph Â· vN` transcript card is only created when the
   transcript can actually draw a diagram: mermaid rendering *and* a native
   terminal image protocol. Previously the card was gated on the mermaid setting
   alone, while the markdown renderer also requires a native protocol, so on
   terminals without Kitty/iTerm2/Sixel the card degraded into ~100 lines of raw
-  `flowchart LR …` source. The live plan is still shown by the swarm strip and
+  `flowchart LR â€¦` source. The live plan is still shown by the swarm strip and
   the dedicated swarm page.
 
 ### Changed
@@ -3312,7 +3316,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
 - Disclosure of what the 1.0.92 verdict actually was, since it matters for
   anyone triaging the report: VirusTotal showed 8/65 for
   `alphacode-windows-x86_64(2).zip` (sha256
-  `aa30c118…f279c1ca`), and seven of those eight share one engine. BitDefender
+  `aa30c118â€¦f279c1ca`), and seven of those eight share one engine. BitDefender
   reported `Gen:Variant.Barys.381847`; MicroWorld-eScan, ALYac, VIPRE, GData and
   Emsisoft reported the same family, and Arcabit its `Trojan.Barys` naming.
   CTX added `zip.unknown.generic`. Microsoft, CrowdStrike, SentinelOne,
@@ -3348,7 +3352,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
 
 - Proactive compaction could never fire for a model missing from the catalog.
   Providers report `DEFAULT_CONTEXT_LIMIT` (2,000,000,000 tokens) for an unknown
-  model, deliberately, so prompt sizing never fails closed — but that number was
+  model, deliberately, so prompt sizing never fails closed â€” but that number was
   then used as the compaction budget, and 85% of 2e9 is unreachable by any real
   transcript. Compaction therefore only ran reactively, after the provider
   returned a context-limit error. The budget now maps that sentinel to a
@@ -3376,7 +3380,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   existing `lock_test_env()` guard.
 - `alphacode --version` could report an older release than the binary was built
   from. The release-tag fallback used `git describe --abbrev=0`, which returns
-  the nearest tag rather than one at HEAD, and accepted it without checking —
+  the nearest tag rather than one at HEAD, and accepted it without checking â€”
   so a build from an untagged tree advertised whichever old tag happened to be
   closest (observed: `v1.0.91` from a 1.0.93 build whose VERSIONINFO correctly
   said 1.0.93). It now requires `--exact-match` and otherwise falls back to the
@@ -3600,7 +3604,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   401 marks the *rejected* key generation as needing re-login rather than
   silently retrying with a key the gateway already refused.
 - Find-in-page over the transcript. `Ctrl+F` opens a search bar above the
-  composer; typing filters the transcript live, `Enter` / `↑` / `↓` step
+  composer; typing filters the transcript live, `Enter` / `â†‘` / `â†“` step
   through the hits (scrolling the viewport to each one), `Alt+C` toggles
   case-sensitivity, and `Esc` closes the bar and leaves the viewport where
   the user navigated to. Every hit on screen is painted with a soft amber
@@ -3608,13 +3612,13 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   answerable at a glance. `/find <text>` does the same thing and is
   discoverable from the slash-command palette.
   The search runs against the *rendered* transcript rather than the raw
-  message list, so it finds exactly what the user can see — markdown
-  headings, role labels, and text that survived truncation — and never
+  message list, so it finds exactly what the user can see â€” markdown
+  headings, role labels, and text that survived truncation â€” and never
   reports a hit inside trimmed tool output. The hit index is cached against
   the query and the transcript size, so an idle TUI does not rescan on every
   frame.
-- The composer is now a real text field. `Shift+←` / `Shift+→` select text,
-  `Ctrl`/`Alt`+`Shift+←`/`→` extend by word, `Shift+Home` / `Shift+End` select
+- The composer is now a real text field. `Shift+â†` / `Shift+â†’` select text,
+  `Ctrl`/`Alt`+`Shift+â†`/`â†’` extend by word, `Shift+Home` / `Shift+End` select
   to the boundaries of the draft, `Ctrl+C` copies the selection, `Ctrl+X` cuts
   it, and typing or pasting over a selection replaces it. The selection is
   painted with the same highlight the transcript uses for mouse selections, so
@@ -3653,7 +3657,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   unchanged message instead of O(payload).
 - The message cache's memo key now mixes in a content fingerprint. It was
   keyed on buffer addresses and lengths alone, and the allocator routinely
-  hands a freed message's address to the next message of the same length — a
+  hands a freed message's address to the next message of the same length â€” a
   collision there let an unrelated message inherit the previous message's
   cached render.
 - The pinned todo band no longer re-renders and deep-clones the todo card on
@@ -3673,7 +3677,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   six-row, 73-cell `ALPHACODE` block lettering with no embedded escapes, and
   `wordmark_art_carries_no_ansi_escapes` pins that. The escapes had a second
   cost: `wordmark_for` measures rows with `unicode-width`, which counted the
-  escape bytes as printable cells and saw the art as 362 columns wide — so the
+  escape bytes as printable cells and saw the art as 362 columns wide â€” so the
   block tier was almost never selected, and when it was, it was centred from
   that bogus width.
 - The TUI header's gradient rule spilled onto an extra row. Header lines are
@@ -3681,7 +3685,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   every frame showed the full-width rule followed by a lone one-cell dash.
   `gradient_separator_occupies_one_row_after_wrapping` measures the real wrap
   pipeline so the header height stays stable.
-- A narrow TUI header no longer ends in a dangling `·`. The separator before
+- A narrow TUI header no longer ends in a dangling `Â·`. The separator before
   `/model to switch` was pushed independently of the hint, so on terminals too
   narrow for the hint the model line still ended in a floating separator, which
   read as a string cut off mid-way.
@@ -3696,7 +3700,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   waiting for the user with the tool failures that caused it still
   unexplained. The harness now recognises a closing message that narrates an
   unperformed action *after a failed tool result* and asks the model to
-  actually perform it — bounded to one attempt per turn, and only when the
+  actually perform it â€” bounded to one attempt per turn, and only when the
   round being answered contained a failure, so an ordinary successful reply is
   never continued.
 - A failed render no longer takes the whole session down. The release
@@ -3734,7 +3738,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   "cache hit must not invoke the build closure" guard was a `panic!` inside
   the closure, but that closure runs on a spawned worker wrapped in
   `catch_unwind`, so the panic was swallowed and the assertion could never
-  fail — it only printed a panic banner on every run. The guard is now an
+  fail â€” it only printed a panic banner on every run. The guard is now an
   atomic flag the test owns and asserts after the cache hit returns. A build
   panic is also logged instead of vanishing: a failed row build previously
   looked exactly like a provider that returned no models.
@@ -3759,21 +3763,21 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   gradient rule was painted at `chunks[3].y - 1`, which is the transcript's own
   last row whenever the transcript fills its chunk. Since nothing is appended
   after a freshly sent prompt until the first token arrives, the rule drew a row
-  of `─` straight across the message you had just submitted, and the prompt only
+  of `â”€` straight across the message you had just submitted, and the prompt only
   reappeared once the assistant had something to stream. The same row carries
-  the live streaming line and the legacy `↓N` overflow indicator, so both were
+  the live streaming line and the legacy `â†“N` overflow indicator, so both were
   being erased too. The rule is now drawn only into the slack row between the
   transcript and the status line, and only when that row exists.
 - The composer sits at the bottom of the screen again. Every chunk of the chat
   column was a `Constraint::Length`, and ratatui's default `Flex::Start` parks
-  whatever the constraints do not claim in the *final* spacer — so on a short
+  whatever the constraints do not claim in the *final* spacer â€” so on a short
   conversation in a tall terminal the status line and composer floated in the
   middle of the screen with a large blank band beneath them (11 rows on a 40-row
   terminal), and the composer slid one row further down for every transcript
   line that arrived. The unused rows are now reserved as an explicit gap chunk,
   which keeps the transcript top-anchored and the bottom chrome flush with the
   bottom of the frame at every terminal size.
-- The right-hand session facts render again, and the `↓N` scrolled-past
+- The right-hand session facts render again, and the `â†“N` scrolled-past
   indicator is visible. Both were blocked by the gradient rule above: the fact
   stack's documented anchor is `input_area.bottom() - 1` and it may only climb
   through *contiguous* blank rows, so one full-width rule immediately above the
@@ -3822,7 +3826,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
 
 - The bottom session/status row no longer loses information when the terminal
   is narrow. It used to be one long concatenation that a trailing ellipsis cut
-  from the right, so the casualty was always whatever text sat last — the
+  from the right, so the casualty was always whatever text sat last â€” the
   context reading, the token totals, and the `+N queued` count. The idle
   stats row, the streaming row, and the running-tool row are now assembled
   from priority-tagged segments that are dropped lowest-priority-first, with
@@ -3832,8 +3836,8 @@ httpflow-first differential testing, and a GUI-wide visual pass.
 - The header's gradient separator spans the full terminal width instead of
   stopping at 120 columns, where it left a dead gap that read as a rendering
   glitch on wide terminals.
-- Bottom-chrome colors — the status row, the right-hand session facts, the
-  overscroll line, the notification line, and the send-mode indicator — now
+- Bottom-chrome colors â€” the status row, the right-hand session facts, the
+  overscroll line, the notification line, and the send-mode indicator â€” now
   come from the shared theme roles (`accent`, `success`, `warning`, `error`,
   `info`, `dim`, and a new `muted_text` role) instead of roughly forty
   hardcoded RGB values. These rows, and the header, now follow `/theme`
@@ -3843,7 +3847,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   harness only killed the direct child, so `sh -c "sleep 60"` left its
   `sleep` grandchild alive holding the inherited stdout/stderr pipes, and
   `run_bounded` stayed blocked in the output drain for the rest of the sleep
-  — the "timeout hangs the session" failure the harness exists to prevent.
+  â€” the "timeout hangs the session" failure the harness exists to prevent.
   The child is now spawned in its own process group and that group is
   signaled on timeout, mirroring what `taskkill /T` already did on Windows.
 - The system prompt keeps the guidance the 1.0.79 rewrite had dropped: treat
@@ -3940,7 +3944,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
 - Tests that `chdir` into a temporary directory now restore the working
   directory on every exit path. The restore used to sit after the assertions, so
   one failed assertion left the process inside a directory that was then
-  deleted, and every later test calling `current_dir()` failed with ENOENT —
+  deleted, and every later test calling `current_dir()` failed with ENOENT â€”
   turning a single real failure into a cascade of unrelated-looking ones.
 - macOS: the native-scroll bridge tests build a short socket path again. The
   previous name overflowed `sun_path` (104 bytes) inside CI's long `TMPDIR`, and
@@ -4089,7 +4093,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   `HKCU\Environment\Path` while the README claimed the installer did it for them.
   `-AddPath` closes that gap, and is deliberately narrow:
   - writes **only** `HKCU\Environment\Path`. The machine-wide PATH is never
-    touched — that needs admin and would affect every user on the machine;
+    touched â€” that needs admin and would affect every user on the machine;
   - **never rewrites `$env:PATH`.** The session PATH is the merge of user +
     machine + anything the session added; rebuilding it from the registry would
     silently drop those session-only entries. The running shell is left alone and
@@ -4100,7 +4104,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   - reads the value *unexpanded* and writes it back with its original registry
     kind. `[Environment]::GetEnvironmentVariable('Path','User')` expands
     `REG_EXPAND_SZ`, so a PATH containing `%USERPROFILE%\bin` would have come
-    back already substituted and been frozen to today's literal path — a silent,
+    back already substituted and been frozen to today's literal path â€” a silent,
     permanent regression for anyone who later renames their user directory or
     copies the install elsewhere;
   - refuses rather than truncating if the result would exceed the Windows
@@ -4121,7 +4125,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   5.1.** The install prefix was selected with `$IsWindows`, a variable that only
   exists in PowerShell 6+. The documented invocation is `iwr ... | iex`, which
   on a default Windows machine runs 5.1, where `$IsWindows` is undefined and
-  evaluates to `$null` — so the Windows branch was dead code on the shell most
+  evaluates to `$null` â€” so the Windows branch was dead code on the shell most
   users actually run, and binaries silently went to `$HOME/.local` instead of
   `%LOCALAPPDATA%\alphacode`. That also made `uninstall.ps1` miss them: it looks
   for `%LOCALAPPDATA%\alphacode\bin`, so uninstalling reported success while
@@ -4132,7 +4136,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   `install.ps1` is distributed as `iwr ... | iex` and is routinely run by Windows
   PowerShell 5.1, which decodes a BOM-less file as the ANSI code page. In CP1252
   the byte `0x94` is a right double quotation mark, so a UTF-8 em dash
-  (`E2 80 94`) decodes to two mojibake characters *and a closing quote* — which
+  (`E2 80 94`) decodes to two mojibake characters *and a closing quote* â€” which
   terminates the surrounding string and turns the rest of the line into a
   syntax error. `install.ps1` already carried one such character. CI could not
   have caught it: the check used `PSParser::Tokenize`, which only splits text
@@ -4142,10 +4146,10 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   non-ASCII byte** in a `.ps1`, and **runs the PATH tests**.
 - **`scripts/tests/install-path.tests.ps1` covers the PATH logic.** The
   installer mutates a system-level setting, so the decision-making half is a
-  pure function over a string and is exercised over a matrix of shapes — empty,
+  pure function over a string and is exercised over a matrix of shapes â€” empty,
   `;;`-doubled separators, trailing separators, case differences, `%VAR%`
   references, paths with spaces, sibling directories sharing a prefix, and
-  re-runs — plus a dry run that asserts the registry and the session PATH are
+  re-runs â€” plus a dry run that asserts the registry and the session PATH are
   both untouched. The suite loads the functions by parsing `install.ps1`'s AST
   rather than dot-sourcing it, so it never downloads or installs anything, and
   it asserts the functions are *callable* rather than merely present: an earlier
@@ -4162,21 +4166,21 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   `coerce_command_field`, which also adds case-insensitive lookup, and the
   fix-it line shows a command (`ls -la`) rather than a file path. It deliberately
   has **no** "the only string field must be the command" fallback, because
-  `BashInput` also carries `intent` and `justification` — that fallback would
+  `BashInput` also carries `intent` and `justification` â€” that fallback would
   execute a description of what to do as a shell line. `{"intent": "clean the tmp
   directory"}` is rejected, and there is a test saying so.
 
 - **The onboarding accessibility metric counted its own banner chrome.** Tier
   10's `no_unicode_dependence` scan is documented as counting load-bearing prose,
-  with "logo is decorative" excluded. It detected art with a single heuristic —
-  a line whose letters are under half its non-space characters — and three lines
-  slipped past it: the version banner `┌ Alphacode v1.0.52-test ┐` (0.56, mostly
-  letters), the title rule `─── Welcome to alphacode ───`, and the logo
-  `✨ alphacode`. Nine glyphs, which is what the assertion reported. Decorative
+  with "logo is decorative" excluded. It detected art with a single heuristic â€”
+  a line whose letters are under half its non-space characters â€” and three lines
+  slipped past it: the version banner `â”Œ Alphacode v1.0.52-test â”` (0.56, mostly
+  letters), the title rule `â”€â”€â”€ Welcome to alphacode â”€â”€â”€`, and the logo
+  `âœ¨ alphacode`. Nine glyphs, which is what the assertion reported. Decorative
   framing is now stripped from the edges of a prose line and the text kept, on
-  the same reasoning already applied to the `✓ `/`▸`/`•` marks in that function:
+  the same reasoning already applied to the `âœ“ `/`â–¸`/`â€¢` marks in that function:
   the glyph carries nothing the words do not, so nothing load-bearing can depend
-  on it. Stripping is symmetric — a line framed on both sides is a banner or
+  on it. Stripping is symmetric â€” a line framed on both sides is a banner or
   title rule, whereas a lone leading glyph could equally be an emoji closing a
   real sentence.
 
@@ -4184,7 +4188,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   cleared one of the two tiers.** Both surfaced while fixing the loop below:
   `clear_session` collected the keys to drop from the runtime-failure map alone,
   so a session's *malformed* streaks survived into the next session that reused
-  the id — and the stored error text was never dropped at all, leaking one
+  the id â€” and the stored error text was never dropped at all, leaking one
   session's messages into another and growing without bound. `record_success` was
   written `failures.remove(..).is_some() || malformed.remove(..).is_some()`,
   whose short-circuit skips the second removal whenever the first one hits, so a
@@ -4193,12 +4197,12 @@ httpflow-first differential testing, and a GUI-wide visual pass.
 - **An identical malformed tool call could be re-sent without limit.** `write`
   and `bash` both reported `missing field \`file_path\`` /
   `missing field \`command\``, "The call carried no arguments at all", and the
-  model re-sent the byte-identical call — eight times in one observed session,
+  model re-sent the byte-identical call â€” eight times in one observed session,
   each one burning a turn to re-learn the same thing. The repeat guard was
   capable of stopping this and was being told not to: input-validation errors
   called `clear_failure`, which *erased* the failure streak for that exact
   (tool, input) pair, so the count could never climb. That exemption bought
-  nothing, because the streak is keyed on the input — a model that genuinely
+  nothing, because the streak is keyed on the input â€” a model that genuinely
   fixes the call sends different input and starts from zero regardless. Malformed
   calls are now counted in their own tier with their own limit (3, deliberately
   more forgiving than the runtime-failure limit of 2), and the refusal quotes the
@@ -4211,7 +4215,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   verdict is explicitly "no amount of model justification can unlock it". So
   `grep -rn "sh" src/`, `git commit -m "fix the sh wrapper"`,
   `echo "run bash later"` and `grep -r "powershell" docs/` were all refused
-  outright — 6 of 7 routine commands in the reported session, over the word `sh`.
+  outright â€” 6 of 7 routine commands in the reported session, over the word `sh`.
   Two exclusions fix it without opening a hole: a word that was **quoted** in the
   original command is data (a grep pattern, a commit message, an echo body is
   never executed), and a program that only reads cannot execute its arguments.
@@ -4230,10 +4234,10 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   `#[serde(default)]` on the struct re-injects both for every key `config.toml`
   omits, and `save` drops a `None` field entirely because TOML has no null. So
   setting the default to nothing round-tripped straight back to the shipped value:
-  `/model` "don't save a default" and `set_default_model(None, …)` were both
+  `/model` "don't save a default" and `set_default_model(None, â€¦)` were both
   no-ops that looked like they worked. Every "did the user pick this?" check was
   then answered by the fallback, which is why onboarding never preferred the
-  strongest model for a first-run user — the one case that path exists for.
+  strongest model for a first-run user â€” the one case that path exists for.
   `Config::has_explicit_provider_defaults` now reads the raw document, where
   "absent" is still distinguishable from "set", and treats a missing or
   unparseable file as "no explicit choice" rather than as a configured install.
@@ -4241,7 +4245,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
 - **`/config ui` swallowed every key, including `Ctrl+C`.** The overlay claimed
   all input and returned before the global control shortcuts ran, so an open
   settings overlay made the app impossible to interrupt or quit with the
-  keyboard, and the mouse did nothing at all — the transcript underneath kept
+  keyboard, and the mouse did nothing at all â€” the transcript underneath kept
   scrolling behind a modal box. `Ctrl` chords now stay global, the wheel steps
   the setting list, and a click outside the box dismisses it (judged against the
   rectangle that was actually painted).
@@ -4256,7 +4260,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
 - **`webfetch` reported "followed 0 redirect(s)" for every redirected fetch.**
   The hop counter was threaded from the redirect loop into the result, but
   `Attempt::Done` hard-coded `hops: 0`, so a fetch that followed three hops
-  told the model it followed none — and the model reads that as "this URL served
+  told the model it followed none â€” and the model reads that as "this URL served
   the content directly", hiding the exact hop worth noticing. The count is now
   the real one, and a loop that somehow runs past the bound reports an error
   instead of hitting an `unreachable!()` panic.
@@ -4266,11 +4270,11 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   token with this tool and send it to the endpoint that rejected the original.
   `forge`, `manipulate`, and `forge_secret` emitted a *two-part* token
   (`header.payload`) when the signature was empty. A compact JWS is always three
-  dot-separated parts — for `alg: none` the signature is the empty string, but
-  the trailing dot is still part of the serialization (RFC 7519 §6). Strict
+  dot-separated parts â€” for `alg: none` the signature is the empty string, but
+  the trailing dot is still part of the serialization (RFC 7519 Â§6). Strict
   servers reject the two-part form as malformed, and the tool's own `decode`
   rejected it as "expected 3 parts". The agent would send the token, see it
-  fail, and report that the `alg:none` bypass does not work — a false negative
+  fail, and report that the `alg:none` bypass does not work â€” a false negative
   caused by our encoder rather than by the target. All three paths now emit
   `header.payload.`, and `decode` names the missing-dot case explicitly instead
   of just counting parts.
@@ -4279,7 +4283,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   perfectly valid.** A bare `serde_json::from_value` rejected an alias key
   (`uri`, `target`, `href`), a bare URL string where an object was expected, a
   single-element array wrapper, and any payload truncated by the provider's
-  streaming decoder — each of which is a recoverable typo that cost a whole
+  streaming decoder â€” each of which is a recoverable typo that cost a whole
   agent turn, and each of which the model then retried byte-for-byte until the
   repeat guard blocked it. All four now resolve through a shared coercion
   ladder (`coerce_url_arg`, `coerce_host_arg`, `coerce_text_arg`), adopted by
@@ -4287,8 +4291,8 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   `nmap`, `subfinder`, `amass`, `assetfinder`, `nikto`, `sqlmap`, `dalfox`,
   `gobuster` and `feroxbuster`. When nothing can be recovered the error names
   the field, the fix, *and* the keys that actually arrived, with an example
-  shaped for that field — a host tool is no longer told to send a path.
-- **`write` reported `missing field \`file_path\`` — and could have silently
+  shaped for that field â€” a host tool is no longer told to send a path.
+- **`write` reported `missing field \`file_path\`` â€” and could have silently
   written a half file.** A long `write` body is the most likely argument in any
   session to exceed the provider's `max_tokens`, and the decoder discarded the
   surviving fields entirely. Complete key/value pairs are now read back out of a
@@ -4311,16 +4315,16 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   (every latency article) and `"ray id"` (generic) were treated as proof of a
   challenge, so those pages paid a wasted request per fetch and could still be
   reported as blocked. Both now require a corroborating vendor marker. The
-  check also stopped copying the whole body into a lowercased buffer — it uses
+  check also stopped copying the whole body into a lowercased buffer â€” it uses
   precompiled `(?i)` literals over the first 16 KB plus a header-level check, so
   a 5 MB page is no longer scanned five times through an extra 5 MB allocation.
-- **HTML→markdown rewrote the contents of code blocks.** `<pre>` bodies were run
+- **HTMLâ†’markdown rewrote the contents of code blocks.** `<pre>` bodies were run
   through the `<strong>`/`<em>`/`<code>`/`<li>` passes, so `**` in a stack trace
   became markdown emphasis, an `_var_` in a payload lost characters, and blank
   lines were reflowed away. For a security tool this is the worst kind of error:
   a wrong payload that still looks right. Fenced code is now extracted first and
   re-inserted verbatim after the entity decode, and blank-line collapsing skips
-  fence interiors. Entity decoding is also single-pass — `&amp;lt;` no longer
+  fence interiors. Entity decoding is also single-pass â€” `&amp;lt;` no longer
   decodes into a real `<`.
 - **Redundant full-buffer copies dominated HTML conversion.** Every stage read
   `text = re.replace_all(&text, "").to_string()`, cloning the entire body
@@ -4343,15 +4347,15 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   with the rest of the request honoured.
 - **Settings can be changed in-app instead of by hand-editing `config.toml`.**
   `/account <provider> settings` was read-only: it printed the current values
-  and then listed the `/account … ` commands you would have to type by hand,
+  and then listed the `/account â€¦ ` commands you would have to type by hand,
   which is the complaint on issue #6. `/config ui` now opens an interactive
-  overlay — arrow keys to move, Space/Enter to toggle, Esc to close — covering
+  overlay â€” arrow keys to move, Space/Enter to toggle, Esc to close â€” covering
   compact notifications, pinned todos, centered output, alphagrep output, and
   tool-call detail. Every row persists through the same `Config` setter the typed
   commands use, so the two paths cannot drift, and the change applies on the
   next frame without a restart. Failed writes are reported in the overlay rather
   than silently reverting, and `/config ui` is listed in the help overlay, the
-  `/help config` entry, the completion list, and the `/config` usage line — a
+  `/help config` entry, the completion list, and the `/config` usage line â€” a
   command you have to guess the name of does not fix the problem it was added
   for.
 - **Scrolling up mid-session moved the cursor to a random place and stopped
@@ -4373,10 +4377,10 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   was refused outright, so the agent invented another name to locate an element
   instead of using the action built for it; those now normalize to
   `interactables`. `interactables` returned 1-based ordinals (`1.`, `2.`, `3.`)
-  while the extension's `resolveElement` selects by a 0-based `index` — and the
+  while the extension's `resolveElement` selects by a 0-based `index` â€” and the
   tool had no parameter to pass one, so the number the agent read meant nothing
   and it guessed a selector instead. That is the direct cause of the
-  `click` → `Element not found` loop. The output now prints `index=N` and
+  `click` â†’ `Element not found` loop. The output now prints `index=N` and
   `index` is accepted on `click`/`hover`/`type`. Separately, the extension
   filters candidates through `visible()`, so an element inside a collapsed menu
   or a `display:none` widget resolved to nothing with no way to reach it;
@@ -4424,18 +4428,18 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   test module fail to compile.
 - **An output-length cap was misread as a context overflow, silently deleting a
   message.** `is_context_limit_error` accepted `maximum tokens`,
-  `token limit`, and `exceeded && tokens` — all of which an *output* cap also
+  `token limit`, and `exceeded && tokens` â€” all of which an *output* cap also
   matches. When a provider rejected a response for exceeding its output limit,
   the app compacted the conversation and retried the identical request, which
   failed the same way, while dropping a message and reporting
-  `Context compacted (emergency) — older messages dropped`. Compaction shrinks
+  `Context compacted (emergency) â€” older messages dropped`. Compaction shrinks
   the input and cannot raise an output cap, so the retry was never going to
   succeed. Output-cap and payload-size errors are now classified separately, and
   neither triggers token compaction.
 - **A transient 404 on `SHA256SUMS` aborted every update, which is what kept
   1.0.65 users on the broken Windows updater.** In `release.yml` each `build`
   job uploads its archive straight to the release, and the separate `release`
-  job merges and uploads `SHA256SUMS` afterwards — so for a window the release
+  job merges and uploads `SHA256SUMS` afterwards â€” so for a window the release
   advertises `SHA256SUMS` while the CDN has not yet propagated it. The client
   fetched that 571-byte file with no retry at all, while the 21 MB archive got
   10 attempts with HTTP Range resume, so a single transient `404 Not Found`
@@ -4444,14 +4448,14 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   It still fails closed if every attempt fails, so an unverified binary is
   never installed; the error now says the release may still be publishing and
   to retry, rather than implying the install is broken. Note that a *missing*
-  `SHA256SUMS` entry in the release payload is deliberately not retried — that
+  `SHA256SUMS` entry in the release payload is deliberately not retried â€” that
   is a real condition rather than propagation lag.
 - **Emergency compaction no longer reports a fabricated token count.** The
   auto-compact path raises the observed input-token count to the full context
   limit so the compactor agrees it is out of room. Because
   `effective_token_count_with` returns `max(estimate, observed)`, that faked
   value leaked into the emitted event, so a 18k conversation was announced as
-  `256,000->18,319 tokens` — reading as though the system prompt had exploded
+  `256,000->18,319 tokens` â€” reading as though the system prompt had exploded
   when it had not. The real pre-compaction size is now captured before the
   counter is raised and restored before compacting. The forced value is still
   used to select the compaction strategy, which is all it was needed for;
@@ -4463,7 +4467,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
 - **The login picker now follows the selected theme.** Its seven chrome colors
   were module-level `const`s holding fixed RGB values, so the screen ignored
   the active palette and rendered as a hardcoded dark panel under all 30+
-  presets — most visibly broken in light themes. They now resolve through
+  presets â€” most visibly broken in light themes. They now resolve through
   `role_color`, using the `PanelBorder`, `PanelBorderMuted`, `MutedText`,
   `Border`, `SelectionBg`, `Dim` and `UserBg` roles. Three of the previous
   literals were byte-identical to those role defaults, so the default palette
@@ -4489,7 +4493,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
 
 - **Streaming markdown no longer deep-clones the whole rendered line tree twice
   per frame.** `IncrementalMarkdownRenderer` kept a second `Vec<Line>` mirror
-  alongside its `Arc`, populated by a full deep clone on every re-render — and
+  alongside its `Arc`, populated by a full deep clone on every re-render â€” and
   the re-render runs on *every streaming frame*, which is exactly where the line
   tree is largest. The mirror existed only to serve `last_lines()`, which had no
   callers. The renderer is now the single owner of its lines, `last_lines()`
@@ -4502,13 +4506,13 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   Eviction is now oldest-first under an 8 MB budget, which keeps ordinary
   typing at the full 128 levels while capping the pathological case. The stack
   also became a `VecDeque`, so the per-keystroke eviction is O(1) instead of an
-  O(128) `Vec::remove(0)` shift — the case that happens constantly during
+  O(128) `Vec::remove(0)` shift â€” the case that happens constantly during
   sustained typing. The retained byte total is now maintained incrementally,
   so eviction and `debug-profile` no longer re-sum the stack.
 - **Provider request fingerprinting serializes each payload once instead of
   twice.** `log_provider_canonical_input` asked for a hash and a character count
   of the same value, and each answer ran its own `serde_json::to_string`. That
-  value is a whole provider request — message array plus every tool schema — so
+  value is a whole provider request â€” message array plus every tool schema â€” so
   the request, system prompt, and tool definitions were each serialized twice,
   on every API call, for every provider, to fill diagnostic fields. Both answers
   now come from one serialization, with identical output and identical
@@ -4517,7 +4521,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   command's stdout and stderr were read with `read_to_string` and only truncated
   to 30 KB afterwards, so a chatty command (`cargo build` on a cold target dir,
   `rg` across `target/`, a verbose test run) held every byte it produced, in both
-  streams simultaneously, before the cap applied — unbounded memory for output
+  streams simultaneously, before the cap applied â€” unbounded memory for output
   that could never reach the model. The reader now keeps a bounded prefix and
   keeps draining to EOF. Draining past the cap is required, not an
   optimisation: stopping the read would fill the pipe buffer and block the child
@@ -4527,7 +4531,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
 
 ### Fixed
 
-- **The transcript could not be scrolled up while the agent was working — the
+- **The transcript could not be scrolled up while the agent was working â€” the
   reported "I cannot scroll up" bug.** Two independent causes, both in the
   scroll path:
   - `handle_prompt_history_navigation` claimed an *unmodified* `Up`/`Down`
@@ -4563,7 +4567,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
 - **`app::tests::swarm_plan_graph_inline` was a guaranteed-red block on every
   default build.** All 29 tests in that file assert on the mermaid
   `ACTIVE_DIAGRAMS` registry, so each needs a plan-graph message to actually
-  render a diagram — but diagram rendering is `#[cfg(feature =
+  render a diagram â€” but diagram rendering is `#[cfg(feature =
   "mermaid-renderer")]`, and that feature is deliberately not in `default`. On a
   default build the seed helper got 0 active diagrams instead of 1 and the file
   failed. CI runs `cargo test --lib` with default features, so this was red on
@@ -4578,9 +4582,9 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   hardware-independent **complexity gates**: each operation is measured at 400
   and 800 rows and the cost must not grow more than 2.5x when the input doubles.
   These fail identically on a laptop and on a shared CI runner, and they catch
-  the regressions that actually occur — a lost cache, a `partition_point` that
+  the regressions that actually occur â€” a lost cache, a `partition_point` that
   became a linear scan, a reintroduced `O(n^2)`. The previous wall-clock budgets
-  (4 ms paint, 2 ms facet toggle, …) were tuned on one dev machine and are now
+  (4 ms paint, 2 ms facet toggle, â€¦) were tuned on one dev machine and are now
   measured and printed on every run but only *enforced* under
   `ALPHACODE_PERF_ABSOLUTE=1`. They were never executed in CI at all, so they
   could not have protected anything; a perf gate that fails for reasons
@@ -4589,12 +4593,12 @@ httpflow-first differential testing, and a GUI-wide visual pass.
 
 ### Added
 
-- `alphacode bugbounty {doctor,install,list}` — first-class, cross-platform
+- `alphacode bugbounty {doctor,install,list}` â€” first-class, cross-platform
   management of the recon toolchain. `doctor` reports present/missing binaries
   with the exact install command for each; `install` resolves a structured
   install command per binary, verifies the required package manager, runs the
   install under a hard timeout with `kill_on_drop`, and re-probes to confirm.
-  Installation is never implicit — the agent reports missing tools and the
+  Installation is never implicit â€” the agent reports missing tools and the
   command, a human runs the install.
 - The doctor and installer now resolve `~/go/bin` (`%USERPROFILE%\go\bin`),
   which is not on `PATH` by default on Windows and often not on Unix. A
@@ -4605,20 +4609,20 @@ httpflow-first differential testing, and a GUI-wide visual pass.
 ### Fixed
 
 - **Command-risk gate bypasses** (each classified `Safe` and would have run):
-  - `LANG=C rm -rf ~` — a leading `VAR=value` assignment was mistaken for the
+  - `LANG=C rm -rf ~` â€” a leading `VAR=value` assignment was mistaken for the
     program name.
   - `powershell -Command "Remove-Item -Recurse -Force $env:USERPROFILE"` and
-    `cmd.exe /C "del /f /q ..."` — the Windows shells were not recognised as
+    `cmd.exe /C "del /f /q ..."` â€” the Windows shells were not recognised as
     opaque script carriers, and the tool schema actively instructs the model
     to use them.
-  - `rm -rf /c/Users/<user>`, `rm -rf C:/Windows` — the protected-path set was
+  - `rm -rf /c/Users/<user>`, `rm -rf C:/Windows` â€” the protected-path set was
     POSIX-only, so every absolute Windows path was unprotected, including the
     Git-Bash `/c/...` drive mount.
-  - `rm -rf ~/.ssh/id_*` — a glob whose parent is protected was only escalated
+  - `rm -rf ~/.ssh/id_*` â€” a glob whose parent is protected was only escalated
     to the `Confirm` tier, which is allowed to execute.
-  - `eval "rm -rf ~"` — `eval` was treated as a transparent wrapper, so the
+  - `eval "rm -rf ~"` â€” `eval` was treated as a transparent wrapper, so the
     quoted script became the "program name".
-  - `chroot /tmp/jail rm -rf ~`, `xargs -I {} rm -rf ~`, `su - root -c "..."` —
+  - `chroot /tmp/jail rm -rf ~`, `xargs -I {} rm -rf ~`, `su - root -c "..."` â€”
     the wrapper-unwrapper stops at any option value it does not recognise and
     left a non-program in the first slot, hiding the destructive verb.
   - Windows `basename` only split on `/`, so `C:\...\cmd.exe` never resolved.
@@ -4660,7 +4664,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   mentioned Cloudflare or captcha, burning a headless browser and stamping a
   false "content may be partial" note on real content.
 - `jwt forge` with `alg: none` emitted `header.payload.` (trailing dot), which
-  every strict verifier — including this tool's own decoder — rejects. The
+  every strict verifier â€” including this tool's own decoder â€” rejects. The
   JWS unsecured form has no trailing dot.
 - `jwt crack` silently fell back to 10 built-in secrets when the wordlist was
   unreadable and reported the result as authoritative; the degraded path is now
@@ -4674,18 +4678,18 @@ httpflow-first differential testing, and a GUI-wide visual pass.
 
 ### Fixed (security reasoning core)
 
-- `mul_div_floor` divided by `d` twice, giving a 10,000× error in the LTV
+- `mul_div_floor` divided by `d` twice, giving a 10,000Ã— error in the LTV
   invariant. A fully-collateralised lending pool was reported as
-  `DebtLteCollateralTimesLtv` violated — a permanent false positive.
+  `DebtLteCollateralTimesLtv` violated â€” a permanent false positive.
 - `evaluate_gates` compared only the *count* of gates, never that they were
   distinct, so twelve copies of one easy gate passed the entire 12-gate web3
   barrier.
 - `should_stop` used `&&` where `||` belonged, so cost could never
-  independently trigger a stop; any action with gain ≥ 0.25 continued
+  independently trigger a stop; any action with gain â‰¥ 0.25 continued
   regardless of cost. `ResourceLedger::pressure` also ignored the wall-clock
   budget that `exhausted()` enforces.
 - `gate_security_relevance` failed *every* `VulnerabilityClass::Custom`, but
-  web3 findings arrive exclusively as `Custom` — so no web3 finding could ever
+  web3 findings arrive exclusively as `Custom` â€” so no web3 finding could ever
   reach `Certain` confidence.
 - `gate_reportability` never consulted the live scope verdict, so a finding on
   an explicitly excluded host passed all seven gates and landed at `Certain`.
@@ -4728,8 +4732,9 @@ httpflow-first differential testing, and a GUI-wide visual pass.
 
 - Pinned CI test/lint jobs to the repository's Rust 1.94.1 toolchain and enabled locked dependency resolution.
 - Made release artifacts use the committed lockfile instead of mutating dependencies during publication.
-- Added a product-wide 100× reliability, performance, accuracy, UX, tools, skills, security, and quality execution plan.
+- Added a product-wide 100Ã— reliability, performance, accuracy, UX, tools, skills, security, and quality execution plan.
 
 ## [1.0.60] - 2026-09-23
 
 - Initial release.
+
