@@ -653,6 +653,15 @@ mod tests {
     }
 
     #[test]
+    fn groq_login_uses_supported_default_model() {
+        assert!(matches!(
+            GROQ_LOGIN_PROVIDER.target,
+            LoginProviderTarget::OpenAiCompatible(profile)
+                if profile.id == "groq" && profile.default_model == Some("openai/gpt-oss-20b")
+        ));
+    }
+
+    #[test]
     fn cerebras_profile_uses_official_openai_compatible_configuration() {
         assert_eq!(CEREBRAS_PROFILE.id, "cerebras");
         assert_eq!(CEREBRAS_PROFILE.display_name, "Cerebras");

@@ -14,14 +14,15 @@ adheres to [Semantic Versioning](https://semver.org/).
 - Clarified hunt/runtime guidance to avoid identical retry loops: timeout and scope-block messages now direct the agent to record the blocker and continue with in-scope or alternative approaches.
 - Clarified hunt-mode held-command guidance so missions that explicitly authorize evidence preservation pass a substantive justification on the first attempt.
 - Added hunt closure discipline: repeated identical failures are capped and recorded as blockers, and missions with named deliverables must verify the artifact exists before ending.
-- Fixed Termux (Android arm64) source builds by making rboard non-Android-only and adding a Termux clipboard backend (	ermux-clipboard-get/set, with OSC 52 copy fallback).
+- Fixed Termux (Android arm64) source builds by making `arboard` non-Android-only and adding a Termux clipboard backend (`termux-clipboard-get/set`, with OSC 52 copy fallback).
 - Preserved tool-call thought signatures in interactive conversation history so providers can reuse them on follow-up requests.
 - Kept Gemini API thought signatures with their original tool calls when streaming and sending follow-up requests through Google's OpenAI-compatible endpoint.
+- Fixed Groq login validation returning HTTP 404 by replacing the retired `llama-3.1-8b-instant` default with `openai/gpt-oss-20b`.
 
 ### Added
 
-- Added Anubis Router (nubisrouter) as an OpenAI-compatible API-key provider (ANUBIS_ROUTER_API_KEY, https://api.anubisrouter.com/v1), defaulting to deepseek/deepseek-v4.1-flash.
-- Added AI API (iapi-network) as an OpenAI-compatible API-key provider (AIAPI_NETWORK_API_KEY, https://api.aiapi.network/v1), with live text-model discovery and default deepseek-v4.1-flash.
+- Added Anubis Router (`anubisrouter`) as an OpenAI-compatible API-key provider (`ANUBIS_ROUTER_API_KEY`, `https://api.anubisrouter.com/v1`), defaulting to `deepseek/deepseek-v4.1-flash`.
+- Added AI API (`aiapi-network`) as an OpenAI-compatible API-key provider (`AIAPI_NETWORK_API_KEY`, `https://api.aiapi.network/v1`), with live text-model discovery and default `deepseek-v4.1-flash`.
 
 ## [1.1.53]
 
