@@ -264,6 +264,27 @@ pub fn build_chat_messages(
     include_reasoning_content: bool,
     allow_image_input: bool,
 ) -> Vec<Value> {
+    build_chat_messages_for_endpoint(
+        messages,
+        system,
+        allow_reasoning,
+        include_reasoning_content,
+        allow_image_input,
+        "",
+    )
+}
+
+pub(crate) fn build_chat_messages_for_endpoint(
+    messages: &[Message],
+    system: &str,
+    allow_reasoning: bool,
+    include_reasoning_content: bool,
+    allow_image_input: bool,
+    api_base: &str,
+) -> Vec<Value> {
+    // History can survive a provider switch. Only Google's endpoint gets its extension.
+    let gemini = api_base.trim_end_matches('/')
+        == crate::alphacode_provider_metadata::GEMINI_OPENAI_COMPAT_PROFILE.api_base;
     // Build messages in OpenAI format
     // Tool calls can expand one source message into an assistant message plus
     // one or more tool outputs. Reserving a modest upper estimate avoids
@@ -438,7 +459,10 @@ pub fn build_chat_messages(
                             reasoning_content.push_str(text);
                         }
                         ContentBlock::ToolUse {
-                            id, name, input, ..
+                            id,
+                            name,
+                            input,
+                            thought_signature,
                         } => {
                             let args = if input.is_object() {
                                 let mut input = input.clone();
@@ -447,14 +471,26 @@ pub fn build_chat_messages(
                             } else {
                                 "{}".to_string()
                             };
-                            tool_calls.push(serde_json::json!({
+                            let mut call = serde_json::json!({
                                 "id": sanitize_tool_id(id),
                                 "type": "function",
                                 "function": {
                                     "name": name,
                                     "arguments": args
                                 }
-                            }));
+                            });
+                            if gemini
+                                && let Some(signature) = thought_signature
+                                && !signature.is_empty()
+                                && !signature
+                                    .chars()
+                                    .any(crate::alphacode_provider_core::is_wire_control_char)
+                            {
+                                call["extra_content"] = serde_json::json!({
+                                    "google": { "thought_signature": signature }
+                                });
+                            }
+                            tool_calls.push(call);
                             tool_calls_seen.insert(id.as_str());
                             if let Some(output) = pending_tool_results.remove(id.as_str()) {
                                 post_tool_outputs.push((id.as_str(), output));
@@ -853,6 +889,58 @@ mod sanitize_schema_tests {
             timestamp: None,
             tool_duration_ms: None,
         }
+    }
+
+    #[test]
+    fn gemini_replays_only_original_signatures_across_parallel_and_sequential_calls() {
+        let signed = |id: &str, signature: &str| {
+            let mut message = assistant_tool_use(id);
+            if let ContentBlock::ToolUse {
+                thought_signature, ..
+            } = &mut message.content[0]
+            {
+                *thought_signature = Some(signature.into());
+            }
+            message
+        };
+        let mut parallel = signed("a", "A+/=");
+        parallel.content.extend(assistant_tool_use("b").content);
+        let history = [
+            Message::user("go"),
+            parallel,
+            Message::tool_result("b", "second", false),
+            Message::tool_result("a", "first", false),
+            signed("c", "C=="),
+            Message::tool_result("c", "third", false),
+        ];
+        let build =
+            |base| super::build_chat_messages_for_endpoint(&history, "", false, false, false, base);
+        let gemini = build("https://generativelanguage.googleapis.com/v1beta/openai/");
+        let function = json!({"name":"read","arguments":r#"{"path":"x"}"#});
+        assert_eq!(
+            json!(gemini),
+            json!([
+                {"role":"user","content":"go"},
+                {"role":"assistant","content":"","tool_calls":[
+                    {"id":"a","type":"function","function":function,
+                     "extra_content":{"google":{"thought_signature":"A+/="}}},
+                    {"id":"b","type":"function","function":function}
+                ]},
+                {"role":"tool","tool_call_id":"a","content":"first"},
+                {"role":"tool","tool_call_id":"b","content":"second"},
+                {"role":"assistant","content":"","tool_calls":[
+                    {"id":"c","type":"function","function":function,
+                     "extra_content":{"google":{"thought_signature":"C=="}}}
+                ]},
+                {"role":"tool","tool_call_id":"c","content":"third"}
+            ])
+        );
+        let other = build("https://example.org/v1");
+        assert_eq!(
+            other,
+            build_chat_messages(&history, "", false, false, false)
+        );
+        assert!(!json!(other).to_string().contains("extra_content"));
     }
 
     /// Golden shape for the reorder pass: a tool output that arrives

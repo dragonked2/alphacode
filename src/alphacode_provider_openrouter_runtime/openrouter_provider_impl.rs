@@ -176,13 +176,15 @@ async fn complete_openrouter(
         false
     };
 
-    let api_messages = crate::alphacode_provider_openrouter::request::build_chat_messages(
-        &effective_messages,
-        system,
-        allow_reasoning,
-        include_reasoning_content,
-        allow_image_input,
-    );
+    let api_messages =
+        crate::alphacode_provider_openrouter::request::build_chat_messages_for_endpoint(
+            &effective_messages,
+            system,
+            allow_reasoning,
+            include_reasoning_content,
+            allow_image_input,
+            &provider.api_base,
+        );
 
     // Build tools in OpenAI format (memoized in the request
     // module; see `build_tools` there for the keying).

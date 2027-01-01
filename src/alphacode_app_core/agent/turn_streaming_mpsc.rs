@@ -1036,7 +1036,7 @@ impl Agent {
                     id: tc.id.clone(),
                     name: tc.name.clone(),
                     input: tc.input.clone(),
-                    thought_signature: None,
+                    thought_signature: tc.thought_signature.clone(),
                 });
             }
 

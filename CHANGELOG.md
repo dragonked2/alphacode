@@ -6,6 +6,11 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Preserved tool-call thought signatures in interactive conversation history so providers can reuse them on follow-up requests.
+- Kept Gemini API thought signatures with their original tool calls when streaming and sending follow-up requests through Google's OpenAI-compatible endpoint.
+
 ## [1.1.53]
 
 ### Added
