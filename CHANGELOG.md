@@ -6,6 +6,10 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Filtered Groq speech, transcription, and safety models from `/model` and blocked selecting them for chat.
+
 ## [1.1.53]
 
 ### Added

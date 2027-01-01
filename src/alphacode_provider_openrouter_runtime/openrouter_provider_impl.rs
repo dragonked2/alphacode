@@ -1307,6 +1307,52 @@ mod catalog_namespace_tests {
     }
 
     #[test]
+    fn groq_catalog_filters_non_chat_models_and_keeps_discovered_chat_ids() {
+        let profile = crate::provider_catalog::GROQ_PROFILE;
+        let mut groq = provider(profile.api_base, bearer("test"), Some(profile.id));
+        groq.supports_provider_features = false;
+        groq.set_model("openai/gpt-oss-20b").unwrap();
+        let catalog = r#"{"data":[
+            {"id":"whisper-large-v3-turbo"},
+            {"id":"openai/gpt-oss-20b"},
+            {"id":"canopylabs/orpheus-v1-english"},
+            {"id":"openai/gpt-oss-120b"},
+            {"id":"meta-llama/llama-prompt-guard-2-22m"},
+            {"id":"qwen/qwen3.8-27b"},
+            {"id":"openai/gpt-oss-safeguard-20b"},
+            {"id":"new-vendor/future-chat"}
+        ]}"#;
+        {
+            let mut cache = groq.models_cache.try_write().unwrap();
+            cache.models = parse_openai_compatible_models_response(catalog).unwrap();
+            cache.fetched = true;
+        }
+        let expected = [
+            "openai/gpt-oss-20b",
+            "openai/gpt-oss-120b",
+            "qwen/qwen3.8-27b",
+            "new-vendor/future-chat",
+        ];
+        assert_eq!(groq.available_models_for_switching(), expected);
+        let routes: Vec<_> = groq.model_routes().into_iter().map(|r| r.model).collect();
+        assert_eq!(routes, expected);
+        assert_eq!(groq.models_cache.try_read().unwrap().models.len(), 8);
+    }
+
+    #[test]
+    fn groq_rejects_non_chat_switch_without_changing_the_current_model() {
+        let profile = crate::provider_catalog::GROQ_PROFILE;
+        let mut groq = provider(profile.api_base, bearer("test"), Some(profile.id));
+        groq.supports_provider_features = false;
+        groq.set_model("qwen/qwen3.8-27b").unwrap();
+        assert!(groq.set_model("whisper-large-v3").is_err());
+        assert_eq!(groq.model(), "qwen/qwen3.8-27b");
+
+        let custom = provider("https://example.org/v1", bearer("test"), Some("custom"));
+        assert!(custom.set_model("whisper-large-v3").is_ok());
+    }
+
+    #[test]
     fn credential_fingerprint_is_stable_secret_free_and_rotation_sensitive() {
         let a = bearer("test-token-alpha");
         let b = bearer("test-token-alpha");

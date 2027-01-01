@@ -928,6 +928,11 @@ pub fn openai_compatible_profile_model_supports_chat(profile_id: &str, model: &s
     if profile_id.eq_ignore_ascii_case(crate::alphacode_provider_metadata::ORCAROUTER_PROFILE.id) {
         return orcarouter_model_supports_chat(model);
     }
+    if profile_id.eq_ignore_ascii_case(GROQ_PROFILE.id) {
+        // Groq mixes chat, audio, and safety models in /models. Apply the
+        // picker filter to the switching list and explicit selections too.
+        return crate::provider::is_listable_model_name(model);
+    }
     if profile_id.eq_ignore_ascii_case(MUSECODE_PROFILE.id) {
         // Meta's /models response also includes these families, but their
         // tasks use image, transcription, or segmentation endpoints.

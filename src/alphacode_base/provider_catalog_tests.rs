@@ -479,10 +479,24 @@ fn orcarouter_endpoint_capabilities_gate_chat_models() {
         );
     }
 
-    // Other profiles keep their permissive behavior.
+    // Profiles without chat restrictions still ignore OrcaRouter metadata.
     assert!(openai_compatible_profile_model_supports_chat(
+        "mistral",
+        "embed/text-3"
+    ));
+}
+
+#[test]
+fn groq_filters_embeddings_without_an_allowlist() {
+    use super::openai_compatible_profile_model_supports_chat;
+
+    assert!(!openai_compatible_profile_model_supports_chat(
         "groq",
         "embed/text-3"
+    ));
+    assert!(openai_compatible_profile_model_supports_chat(
+        "Groq",
+        "new-vendor/future-chat"
     ));
 }
 
