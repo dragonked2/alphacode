@@ -1469,6 +1469,7 @@ AlphaCode is free and open source, and it is kept that way with the help of orga
 | Partner | What they provide | How AlphaCode uses it |
 |---|---|---|
 | [**Token Harbor**](https://tokenharbor.ai/) | A unified, OpenAI-compatible API gateway for leading hosted models, with a zero-priced, tool-capable tier. | Helps power the free **AlphaCloud** experience, so a new user can start without a paid key. The default route is a zero-cost, tool-capable model. [See provider setup](#models-and-providers). |
+| [**Browser302**](https://proxy302.com/register?ref=1f76b3d8f018d5b7c8) (Sponsored) | Cloud-based isolated Chromium infrastructure for AI agents and browser automation, with remote browser control, MCP integration, and dedicated residential IP options. | Sponsored partnership. Browser302 provides isolated cloud Chromium infrastructure for AI agents, featuring remote browser automation, MCP integration, and dedicated residential IP support. |
 | [**SignPath Foundation**](https://signpath.org/) | Free code signing for open-source projects. | AlphaCode has been accepted into the program; the release pipeline is wired to Authenticode-sign the Windows builds. [See the code-signing runbook](docs/engineering/code-signing.md). |
 | **Individual supporters** | One-off and recurring support for development time. | [Buy Me a Coffee](https://www.buymeacoffee.com/dragonked2). |
 
