@@ -871,13 +871,17 @@ fn test_handle_post_connect_defers_reload_followup_to_server_history_payload() {
     };
 
     let outcome = rt
-        .block_on(remote::handle_post_connect(
-            &mut app,
-            &mut terminal,
-            &mut remote,
-            &mut state,
-            Some(session_id),
+        .block_on(tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            remote::handle_post_connect(
+                &mut app,
+                &mut terminal,
+                &mut remote,
+                &mut state,
+                Some(session_id),
+            ),
         ))
+        .expect("post connect should not time out")
         .expect("post connect should succeed");
 
     assert!(matches!(outcome, remote::PostConnectOutcome::Ready));
@@ -931,13 +935,17 @@ fn test_handle_post_connect_clears_deferred_dispatch_before_reload_followup() {
     };
 
     let outcome = rt
-        .block_on(remote::handle_post_connect(
-            &mut app,
-            &mut terminal,
-            &mut remote,
-            &mut state,
-            Some(session_id),
+        .block_on(tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            remote::handle_post_connect(
+                &mut app,
+                &mut terminal,
+                &mut remote,
+                &mut state,
+                Some(session_id),
+            ),
         ))
+        .expect("post connect should not time out")
         .expect("post connect should succeed");
 
     assert!(matches!(outcome, remote::PostConnectOutcome::Ready));

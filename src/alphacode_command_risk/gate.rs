@@ -358,7 +358,7 @@ pub fn gate_with_preauthorization(
                          If this is the work the user asked for, re-issue the same \
                          command with a substantive `justification` (at least \
                          {MIN_JUSTIFICATION_LEN} characters, naming the user request it \
-                         serves — a bare \"yes\"/\"ok\" does not count). For a \
+                         serves, and the artifact/target). When the mission explicitly authorizes evidence preservation, pass the justification on the FIRST attempt — a bare \"yes\"/\"ok\" does not count). For a \
                          headless/unattended run, set {ALLOW_DESTRUCTIVE_CONFIRM_ENV}=1 \
                          to pre-authorize this tier explicitly; without one of those, \
                          the command does not run.",

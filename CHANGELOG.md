@@ -6,6 +6,15 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.1.54]
+
+### Fixed
+
+- Stopped provider-deferral and local-deferral turns from showing cooldown/limitation messaging or blocking continuation; preserved tasks stay available for normal retry/fallback flow.
+- Clarified hunt/runtime guidance to avoid identical retry loops: timeout and scope-block messages now direct the agent to record the blocker and continue with in-scope or alternative approaches.
+- Clarified hunt-mode held-command guidance so missions that explicitly authorize evidence preservation pass a substantive justification on the first attempt.
+- Added hunt closure discipline: repeated identical failures are capped and recorded as blockers, and missions with named deliverables must verify the artifact exists before ending.
+
 ## [1.1.53]
 
 ### Added

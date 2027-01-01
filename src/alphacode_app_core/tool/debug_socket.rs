@@ -148,7 +148,12 @@ async fn execute_debug_command(
         reader.read_line(&mut line),
     )
     .await
-    .map_err(|_| anyhow::anyhow!("Timeout waiting for response ({}s)", timeout_secs))?;
+    .map_err(|_| {
+        anyhow::anyhow!(
+            "Timeout waiting for debug socket response after {}s. Do not retry the identical command in a loop; check the target session is alive, reduce the request scope, or use a shorter command.",
+            timeout_secs
+        )
+    })?;
 
     read_result?;
 

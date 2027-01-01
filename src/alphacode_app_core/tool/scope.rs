@@ -2949,7 +2949,9 @@ fn denied_message(tool: &str, target: &str, reason: &str) -> String {
     format!(
         "Engagement scope block: `{tool}` would contact `{target}` but it is outside the \
          authorized scope for this session ({reason}). Out-of-scope testing is not permitted. \
-         If this target should be tested, add it to the engagement scope first."
+         Record this as SCOPE_BLOCKED (host + reason) and continue with in-scope surface; do not \
+         retry the same out-of-scope target. If this target should be tested, add it to the \
+         engagement scope first (operator decision)."
     )
 }
 
@@ -2975,7 +2977,9 @@ fn dynamic_shell_target_message(tool: &str) -> String {
         "Engagement scope block: `{tool}` would run a network command whose destination is \
          only known when the shell expands it (a variable or command substitution). The scope \
          gate cannot verify an unknown destination, so it is refused rather than assumed \
-         in-scope. Write the target literally, or run the request through `webfetch`/`httpflow`."
+         in-scope. Record as SCOPE_BLOCKED and continue with in-scope surface; do not retry \
+         the same unresolved command. Write the target literally, or run the request through \
+         `webfetch`/`httpflow`."
     )
 }
 
@@ -3423,8 +3427,9 @@ fn browser_scope_refusal(tool: &str, input: &Value, policy: &ScopePolicy) -> Opt
             "Engagement scope block: `browser` action `{action}` {detail}. Cookie \
              access in hunt mode requires an explicitly in-scope `cookie_domain` \
              or `url`; an unfiltered cookie read would dump every domain's \
-             cookies (HttpOnly included) from the operator's browser. Name the \
-             in-scope target domain and retry."
+             cookies (HttpOnly included) from the operator's browser. Record as SCOPE_BLOCKED \
+             and continue with in-scope surface; do not retry the same unscoped cookie action. \
+             Name the in-scope target domain and retry with that domain."
         )
     };
     // A named URL must itself be in scope for every cookie action.

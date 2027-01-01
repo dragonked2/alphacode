@@ -332,3 +332,7 @@ Before submitting:
 - [ ] Duplicate check completed
 - [ ] Program rules followed
 - [ ] All 7 gates passed (documented in finding state)
+
+## Closure / no-retry-loop discipline
+- Identical-failure cap: the same tool/action failing the same way twice is a blocker to record (capture error, apply hint once, then switch tool/approach or record blocker with reopen condition) ? never loop.
+- Closure is mandatory: every run ends with confirmed findings (0 or N), ruled-out classes with controls, blocked items with reopen conditions, and next action. A named deliverable is INCOMPLETE until the artifact exists at the intended path.

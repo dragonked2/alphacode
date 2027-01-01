@@ -531,3 +531,7 @@ Before concluding, reconcile applicable coverage and state its limits:
 4. [ ] API responses checked for leakage enabling further attacks.
 5. [ ] Third-party integrations tested for their specific patterns.
 6. [ ] Severity filter applied to the report (see report skill).
+
+## Closure / no-retry-loop discipline
+- Identical-failure cap: the same tool/action failing the same way twice is a blocker to record (capture error, apply hint once, then switch tool/approach or record blocker with reopen condition) ? never loop.
+- Closure is mandatory: every run ends with confirmed findings (0 or N), ruled-out classes with controls, blocked items with reopen conditions, and next action. A named deliverable is INCOMPLETE until the artifact exists at the intended path.

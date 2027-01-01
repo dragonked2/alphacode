@@ -258,7 +258,7 @@ pub fn concise_tool_error_summary(content: &str) -> Option<String> {
         // fell through to the 80-char tail of the explanation ("... destroy or
         // overwrite /tmp/foo — outside the working directory."), which reads as
         // an unexplained wall instead of "re-issue this with a justification".
-        return Some("held for justification · re-issue the same command with one".to_string());
+        return Some("held for justification - re-issue with a substantive justification (first attempt when mission authorizes evidence)".to_string());
     }
     if detail.starts_with("This command is blocked because") {
         return Some("blocked: protected path · inspect the target before retrying".to_string());

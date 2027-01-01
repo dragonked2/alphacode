@@ -560,11 +560,11 @@ fn build_hint(kind: FailureKind, count: u32, raw: &str) -> String {
         }
         FailureKind::Timeout => {
             if count > 2 {
-                "Hint: timed out repeatedly. You MUST narrow the scope dramatically — use specific line ranges, exact file paths, and avoid scanning entire directories.".into()
+                "Hint: timed out repeatedly. Do not re-run the identical command. Narrow scope dramatically (smaller input/range/timeout budget) or switch tool/approach.".into()
             } else if count > 1 {
-                "Hint: timed out again. Use a smaller scope, narrower file range, or specific line numbers.".into()
+                "Hint: timed out again. Do not repeat the identical call; use a smaller scope/range or switch tool/approach.".into()
             } else {
-                "Hint: timed out. Try a smaller scope or add line range limits.".into()
+                "Hint: timed out. Try a smaller scope, narrower range, or switch approach; avoid repeating the identical command.".into()
             }
         }
         FailureKind::SyntaxError => {
@@ -1045,6 +1045,18 @@ mod tests {
         let _guard = test_lock();
         let a = analyze("connection timed out after 30000ms").unwrap();
         assert_eq!(a.kind, FailureKind::Timeout);
+    }
+
+    #[test]
+    fn timeout_hint_discourages_identical_retry() {
+        let _guard = test_lock();
+        let a = analyze("connection timed out after 30000ms").unwrap();
+        assert_eq!(a.kind, FailureKind::Timeout);
+        let lower = a.hint.to_lowercase();
+        assert!(
+            lower.contains("identical") || lower.contains("switch"),
+            "{lower}"
+        );
     }
 
     #[test]

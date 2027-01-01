@@ -1743,3 +1743,26 @@ fn hunt_mode_trust_stores_get_the_grant_guard() {
         .is_ok()
     );
 }
+
+#[test]
+fn scope_block_messages_include_scope_blocked_and_continue_guidance() {
+    let msg = super::denied_message(
+        "webfetch",
+        "https://ip-api.com/json",
+        "host is out of scope",
+    );
+    assert!(msg.contains("SCOPE_BLOCKED"), "{msg}");
+    assert!(msg.contains("continue with in-scope surface"), "{msg}");
+    assert!(
+        msg.contains("do not retry the same out-of-scope target"),
+        "{msg}"
+    );
+
+    let dyn_msg = super::dynamic_shell_target_message("bash");
+    assert!(dyn_msg.contains("SCOPE_BLOCKED"), "{dyn_msg}");
+    assert!(
+        dyn_msg.contains("continue with in-scope surface"),
+        "{dyn_msg}"
+    );
+    assert!(dyn_msg.contains("do not retry"), "{dyn_msg}");
+}

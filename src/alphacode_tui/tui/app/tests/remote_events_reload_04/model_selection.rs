@@ -199,7 +199,9 @@ fn provider_busy_does_not_restart_retry_cycle_or_claim_network_is_offline() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        text.contains("request was deferred temporarily"),
+        !text.to_ascii_lowercase().contains("deferred temporarily")
+            && !text.to_ascii_lowercase().contains("retry in")
+            && !text.to_ascii_lowercase().contains("cooldown"),
         "{text}"
     );
     assert!(!text.contains("Network appears offline"));
@@ -219,7 +221,9 @@ fn provider_busy_does_not_restart_retry_cycle_or_claim_network_is_offline() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        rendered.contains("request was deferred temporarily"),
+        !rendered.to_ascii_lowercase().contains("deferred temporarily")
+            && !rendered.to_ascii_lowercase().contains("retry in")
+            && !rendered.to_ascii_lowercase().contains("cooldown"),
         "{rendered}"
     );
     assert!(!rendered.contains("Network appears offline"));
@@ -233,10 +237,16 @@ fn provider_busy_does_not_restart_retry_cycle_or_claim_network_is_offline() {
         },
         &mut remote,
     );
-    let local_deferral = &app.display_messages().last().unwrap().content;
-    assert!(local_deferral.contains("paused this request locally"));
-    assert!(local_deferral.contains("kept it queued"));
-    assert!(!local_deferral.contains("returned HTTP 429"));
+    // No cooldown/limitation block: no deferral message, task stays available.
+    assert!(app.rate_limit_reset.is_none());
+    assert!(app.rate_limit_pending_message.is_none());
+    let last = app.display_messages().last().map(|m| m.content.as_str()).unwrap_or("");
+    assert!(
+        !last.to_ascii_lowercase().contains("paused this request locally")
+            && !last.to_ascii_lowercase().contains("deferred temporarily")
+            && !last.to_ascii_lowercase().contains("cooldown"),
+        "{last}"
+    );
 }
 
 /// A provider guardrail refusal (e.g. Anthropic stop_reason "refusal") should

@@ -617,6 +617,17 @@ failure, not a payload shortage. Rules:
   promptly while continuing independent authorized coverage. Severity
   follows evidence, never a quota.
 
+- **Identical-failure cap.** The same tool/action failing the same way
+  twice is a blocker to record, not a retry loop: capture the error,
+  apply the stated hint once, then switch tool/approach or record the
+  blocker with a reopen condition. Never repeat an identical
+  eval/command/download after the hint was already given.
+- **Closure is mandatory.** Every hunt/session ends with a closure:
+  confirmed findings (0 or N), ruled-out classes with controls, blocked
+  items with reopen conditions, and next action. A mission with a named
+  deliverable (report/file/artifact) is INCOMPLETE until that artifact
+  exists at the intended path.
+
 ## HUNT DISCIPLINE (session-level rules — read before the first request)
 
 These rules prevent both costly failure modes: missing a vulnerability because a

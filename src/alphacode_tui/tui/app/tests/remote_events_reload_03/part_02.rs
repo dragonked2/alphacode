@@ -342,7 +342,7 @@ fn test_compacted_history_event_applies_expanded_window() {
 }
 
 #[test]
-fn remote_rate_limit_hint_is_visible_without_automatic_replay() {
+fn remote_rate_limit_does_not_show_cooldown_or_block() {
     let mut app = create_test_app();
     let rt = tokio::runtime::Runtime::new().unwrap();
     let _guard = rt.enter();
@@ -378,13 +378,14 @@ fn remote_rate_limit_hint_is_visible_without_automatic_replay() {
     assert!(app.rate_limit_pending_message.is_none());
     assert_eq!(app.input(), "retry me");
 
-    let last = app
-        .display_messages()
-        .last()
-        .expect("missing rate-limit status message");
-    assert_eq!(last.role, "error");
-    assert_eq!(
-        last.content,
-        "The request was deferred temporarily. Your task is preserved and remains available to continue. Retry in 3s or use /model to switch."
+    // No cooldown/limitation: no deferral error message is shown.
+    assert!(
+        !app.display_messages()
+            .iter()
+            .any(|m| m.content.to_ascii_lowercase().contains("deferred temporarily")
+                || m.content.to_ascii_lowercase().contains("cooldown")
+                || m.content.to_ascii_lowercase().contains("retry in")),
+        "unexpected cooldown/deferral message: {:?}",
+        app.display_messages().iter().map(|m| m.content.as_str()).collect::<Vec<_>>()
     );
 }

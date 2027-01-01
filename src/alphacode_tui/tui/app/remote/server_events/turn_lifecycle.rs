@@ -251,7 +251,7 @@ pub(super) fn apply(
         ServerEvent::Error {
             id,
             message,
-            retry_after_secs,
+            retry_after_secs: _,
         } => {
             if super::super::super::commands_copy::handle_session_copy_error(app, id, &message) {
                 return true;
@@ -324,9 +324,7 @@ pub(super) fn apply(
                 crate::logging::warn(&format!("Provider request deferred or rejected: {message}"));
             }
             if local_deferral {
-                // The local gate must never become a user-visible lockout.
-                // Release its client-side deadline after preserving the
-                // pending payload so the next authorized turn can proceed.
+                // No cooldown/limitation: release any local deadline immediately.
                 app.rate_limit_reset = None;
             }
             let failed_duration = app.display_turn_duration_secs();
@@ -337,28 +335,8 @@ pub(super) fn apply(
             app.clear_streaming_render_state();
             app.streaming_tool_calls.clear();
             app.set_batch_progress(None);
-            if failover_prompt.is_none() {
-                let content = if local_deferral {
-                    "Alphacode paused this request locally and kept it queued. Continuing when the session is ready.".to_string()
-                } else if provider_busy {
-                    // Preserving the task is the important half of this message,
-                    // but the actionable half (how long to wait, how to switch
-                    // routes) must not be dropped: a deferral with no next step
-                    // reads as an unexplained failure.
-                    match retry_after_secs.filter(|seconds| *seconds > 0) {
-                        Some(seconds) => format!(
-                            "The request was deferred temporarily. Your task is preserved and \
-                             remains available to continue. Retry in {seconds}s or use /model to \
-                             switch."
-                        ),
-                        None => "The request was deferred temporarily. Your task is preserved \
-                                 and remains available to continue. Retry when the provider is \
-                                 available, or use /model to switch."
-                            .to_string(),
-                    }
-                } else {
-                    message.clone()
-                };
+            if failover_prompt.is_none() && !local_deferral && !provider_busy {
+                let content = message.clone();
                 app.push_display_message(DisplayMessage::error(content));
             }
             app.is_processing = false;
@@ -383,9 +361,12 @@ pub(super) fn apply(
             // those effects and reset the provider retry budget.
             app.clear_pending_remote_retry();
             app.restore_failed_input_to_box();
+            // No cooldown/limitation block: keep the task available and let normal
+            // retry/fallback flow continue instead of stopping here.
             if provider_busy {
-                crate::alphacode_tui::tui::app::commands::clear_queued_poke_messages(app);
-                return true;
+                crate::logging::warn(
+                    "Provider busy/deferral: skipping cooldown block and continuing normal recovery flow",
+                );
             }
             if let Some(prompt) = failover_prompt {
                 crate::alphacode_tui::tui::app::commands::clear_queued_poke_messages(app);

@@ -85,6 +85,13 @@ resolved planned coverage, a blocker affecting all remaining tasks, the agreed
 budget, or the user's stop request. Do not equate an empty generated task queue
 with exhaustive security coverage.
 
+Identical-failure cap: the same tool/action failing the same way twice is a
+blocker to record (capture error, apply hint once, then switch tool/approach or
+record blocker with reopen condition) ? never loop. Closure is mandatory: every
+run ends with confirmed findings (0 or N), ruled-out classes with controls,
+blocked items with reopen conditions, and next action; a named deliverable means
+INCOMPLETE until the artifact exists at the intended path.
+
 Tool names below are examples, not proof they are installed or needed. Choose
 available tools and tests from the actual surface and request budget. Static
 sites require script/DOM and integration analysis; generic SQL scanning without
