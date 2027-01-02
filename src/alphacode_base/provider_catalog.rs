@@ -432,17 +432,24 @@ pub(crate) fn is_lmstudio_api_base(api_base: &str) -> bool {
 pub(crate) fn cached_catalog_for_resolved_compatible_profile(
     resolved: &ResolvedOpenAiCompatibleProfile,
 ) -> Option<crate::alphacode_provider_openrouter::DiskCache> {
+    cached_catalog_for_compatible_endpoint(&resolved.id, &resolved.api_base)
+}
+
+pub(crate) fn cached_catalog_for_compatible_endpoint(
+    profile_id: &str,
+    api_base: &str,
+) -> Option<crate::alphacode_provider_openrouter::DiskCache> {
     let load = |namespace| {
         let cache =
             crate::alphacode_provider_openrouter::load_disk_cache_entry_for_namespace(namespace)?;
-        compatible_catalog_endpoints_match(cache.source_api_base.as_deref()?, &resolved.api_base)
+        compatible_catalog_endpoints_match(cache.source_api_base.as_deref()?, api_base)
             .then_some(cache)
     };
-    load(&resolved.id).or_else(|| {
-        if !is_lmstudio_api_base(&resolved.api_base) {
+    load(profile_id).or_else(|| {
+        if !is_lmstudio_api_base(api_base) {
             return None;
         }
-        match resolved.id.as_str() {
+        match profile_id {
             "lmstudio" => load(OPENAI_COMPAT_PROFILE.id),
             id if id == OPENAI_COMPAT_PROFILE.id => load("lmstudio"),
             _ => None,
@@ -882,6 +889,12 @@ fn orcarouter_model_supports_chat(model: &str) -> bool {
         return true;
     };
 
+    catalog_row_supports_chat(&info)
+}
+
+pub(crate) fn catalog_row_supports_chat(
+    info: &crate::alphacode_provider_openrouter::ModelInfo,
+) -> bool {
     let advertised: Vec<&str> = info
         .supported_endpoint_types
         .iter()

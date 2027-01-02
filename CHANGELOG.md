@@ -6,6 +6,10 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- OpenAI-compatible providers now suggest up to three chat models from the cached catalog when a request fails with `model_not_found`. Use `/model` to switch manually.
+
 ## [1.1.53]
 
 ### Added

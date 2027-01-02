@@ -230,6 +230,99 @@ fn alphacloud_stream_error(detail: &str) -> String {
     }
 }
 
+/// Share the provider's cache with the stream task without copying model rows.
+pub(super) struct SuggestionCatalog {
+    pub(super) profile_id: Option<String>,
+    pub(super) cache: Arc<RwLock<ModelsCache>>,
+}
+
+impl SuggestionCatalog {
+    fn alternatives(&self, api_base: &str, failed: &str) -> String {
+        if let Ok(cache) = self.cache.try_read()
+            && cache.fetched
+        {
+            return chat_alternatives(&cache.models, self.profile_id.as_deref(), failed);
+        }
+        // Background discovery can populate the endpoint's disk cache first.
+        self.profile_id
+            .as_deref()
+            .and_then(|id| {
+                crate::provider_catalog::cached_catalog_for_compatible_endpoint(id, api_base)
+                    .map(|cache| chat_alternatives(&cache.models, Some(id), failed))
+            })
+            .unwrap_or_default()
+    }
+}
+
+fn chat_alternatives(models: &[ModelInfo], profile: Option<&str>, failed: &str) -> String {
+    let mut ids: Vec<&str> = Vec::new();
+    for model in models {
+        let id = model.id.trim();
+        // Catalog IDs are untrusted text rendered directly in the terminal.
+        if id.len() > 128
+            || !id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"._-/:@+".contains(&c))
+            || id.eq_ignore_ascii_case(failed.trim())
+            || ids.iter().any(|other| other.eq_ignore_ascii_case(id))
+            || !crate::provider::is_listable_model_name(id)
+            || !crate::provider_catalog::catalog_row_supports_chat(model)
+            || profile.is_some_and(|profile| {
+                !crate::provider_catalog::openai_compatible_profile_model_supports_chat(profile, id)
+            })
+        {
+            continue;
+        }
+        ids.push(id);
+        if ids.len() == 3 {
+            break;
+        }
+    }
+    ids.join(", ")
+}
+
+fn explicitly_missing_model(status: reqwest::StatusCode, body: &str) -> bool {
+    matches!(status.as_u16(), 400 | 404 | 422)
+        && serde_json::from_str::<Value>(body).is_ok_and(|json| {
+            let error = json.get("error").unwrap_or(&json);
+            ["code", "type"]
+                .iter()
+                .any(|key| error.get(*key).and_then(Value::as_str) == Some("model_not_found"))
+        })
+}
+
+fn http_error_hint(
+    status: reqwest::StatusCode,
+    api_base: &str,
+    model: &str,
+    request_estimate: usize,
+    body: &str,
+    catalog: Option<&SuggestionCatalog>,
+) -> String {
+    if crate::alphacode_provider_core::error_classification::is_responses_resource_mismatch(body) {
+        return "Hint: Responses history was rejected because it belongs to a different upstream resource. Gateway requests use portable history; if this persists, use a stable upstream route or switch endpoint/model (/model). Compacting does not repair a resource mismatch.".to_string();
+    }
+    if let Some(catalog) = catalog
+        && explicitly_missing_model(status, body)
+    {
+        let choices = catalog.alternatives(api_base, model);
+        // Keep generated advice on a Hint line so error classifiers ignore catalog text.
+        let advice = if choices.is_empty() {
+            "Hint: Run /refresh-model-list, then choose a model with /model.".to_owned()
+        } else {
+            format!("Hint: Choose another model with /model. The cached catalog lists {choices}.")
+        };
+        if crate::provider_catalog::openai_compat_base_is_local(api_base) {
+            return format!(
+                "{}\n{advice}",
+                local_endpoint_troubleshooting_hint(api_base, model)
+            );
+        }
+        return advice;
+    }
+    http_status_troubleshooting_hint(status, api_base, model, request_estimate)
+}
+
 /// Status-aware hint for a completed-but-failed HTTP response. The generic
 /// network/DNS hint above only applies to *send* failures (connection never
 /// established); once the server answered with an error status, blaming DNS
@@ -299,6 +392,7 @@ pub(super) async fn run_stream_with_retries(
     provider_pin: Arc<Mutex<Option<ProviderPin>>>,
     model: String,
     key_source: Option<(String, String, bool, Option<HeaderName>)>,
+    catalog: Option<SuggestionCatalog>,
 ) {
     let mut next_retry_delay = None;
     let mut compatibility_repaired = false;
@@ -475,6 +569,7 @@ pub(super) async fn run_stream_with_retries(
             Arc::clone(&provider_pin),
             model.clone(),
             &mut compatibility_repaired,
+            catalog.as_ref(),
         )
         .await
         {
@@ -611,6 +706,7 @@ async fn stream_response(
     provider_pin: Arc<Mutex<Option<ProviderPin>>>,
     model: String,
     compatibility_repaired: &mut bool,
+    catalog: Option<&SuggestionCatalog>,
 ) -> Result<()> {
     use crate::alphacode_message_types::ConnectionPhase;
     let _ = tx
@@ -644,6 +740,7 @@ async fn stream_response(
             responses_request,
             tx,
             model,
+            catalog,
         )
         .await;
     }
@@ -774,6 +871,7 @@ async fn stream_response(
                 provider_pin,
                 model,
                 compatibility_repaired,
+                catalog,
             ))
             .await;
         }
@@ -800,6 +898,7 @@ async fn stream_response(
                 responses_request,
                 tx,
                 model,
+                catalog,
             )
             .await;
         }
@@ -818,14 +917,14 @@ async fn stream_response(
         } else {
             redact_alphacloud_gateway_brand(&api_base, &upstream_body)
         };
-        let mut hint =
-            if crate::alphacode_provider_core::error_classification::is_responses_resource_mismatch(
-                &upstream_body,
-            ) {
-                "Hint: Responses history was rejected because it belongs to a different upstream resource. Gateway requests use portable history; if this persists, use a stable upstream route or switch endpoint/model (/model). Compacting does not repair a resource mismatch.".to_string()
-            } else {
-                http_status_troubleshooting_hint(status, &api_base, &model, request_estimate)
-            };
+        let mut hint = http_error_hint(
+            status,
+            &api_base,
+            &model,
+            request_estimate,
+            &upstream_body,
+            catalog.filter(|_| !suppress_upstream_error_details && !context_overflow),
+        );
         if context_overflow {
             // The server just told us its real context window. Persist it
             // so the pre-flight guard and the compaction budget stop
@@ -960,6 +1059,10 @@ async fn stream_response(
 /// Used when a gateway model is Responses-only (e.g. AgentRouter's GPT
 /// `*-sol`/`*-astra` models): either directly via the memoized fast path, or
 /// right after the gateway rejected `/chat/completions` for this model.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "same provider and catalog as the chat request"
+)]
 async fn stream_via_responses_endpoint(
     client: Client,
     api_base: String,
@@ -968,6 +1071,7 @@ async fn stream_via_responses_endpoint(
     request: Value,
     tx: mpsc::Sender<Result<StreamEvent>>,
     model: String,
+    catalog: Option<&SuggestionCatalog>,
 ) -> Result<()> {
     use crate::alphacode_message_types::ConnectionPhase;
     let _ = tx
@@ -1087,14 +1191,14 @@ async fn stream_via_responses_endpoint(
         } else {
             redact_alphacloud_gateway_brand(&api_base, &upstream_body)
         };
-        let mut hint =
-            if crate::alphacode_provider_core::error_classification::is_responses_resource_mismatch(
-                &upstream_body,
-            ) {
-                "Hint: Responses history was rejected because it belongs to a different upstream resource. Gateway requests use portable history; if this persists, use a stable upstream route or switch endpoint/model (/model). Compacting does not repair a resource mismatch.".to_string()
-            } else {
-                http_status_troubleshooting_hint(status, &api_base, &model, request_estimate)
-            };
+        let mut hint = http_error_hint(
+            status,
+            &api_base,
+            &model,
+            request_estimate,
+            &upstream_body,
+            catalog.filter(|_| !suppress_upstream_error_details && !context_overflow),
+        );
         if context_overflow {
             let learned = super::parse_reported_context_tokens(&upstream_body);
             if let Some(limit) = learned {
@@ -1291,6 +1395,7 @@ mod tests {
             Arc::new(Mutex::new(None)),
             "fixture".into(),
             None,
+            None,
         ));
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
@@ -1404,6 +1509,7 @@ mod tests {
                 Arc::new(Mutex::new(None)),
                 "compatibility-fixture".into(),
                 &mut compatibility_repaired,
+                None,
             ),
         )
         .await
@@ -1521,6 +1627,88 @@ mod tests {
         assert!(hint.contains("LM Studio"));
         assert!(hint.contains("Local Server"));
         assert!(hint.contains("/v1/models"));
+    }
+
+    #[test]
+    fn model_not_found_requires_a_structured_client_error() {
+        use reqwest::StatusCode;
+        let body = r#"{"error":{"code":"model_not_found"}}"#;
+        for status in [
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ] {
+            assert!(!explicitly_missing_model(status, body));
+        }
+        for other in [
+            "model_not_found",
+            r#"{"error":{"message":"model_not_found"}}"#,
+            r#"{"error":{"code":"route_not_found"}}"#,
+        ] {
+            assert!(!explicitly_missing_model(StatusCode::NOT_FOUND, other));
+        }
+        assert!(explicitly_missing_model(
+            StatusCode::BAD_REQUEST,
+            r#"{"error":{"type":"model_not_found"}}"#
+        ));
+        assert!(explicitly_missing_model(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            r#"{"code":"model_not_found"}"#
+        ));
+    }
+
+    #[test]
+    fn model_not_found_uses_only_the_profile_and_endpoint_that_failed() {
+        let _home = crate::alphacode_base::auth::test_sandbox::AuthTestSandbox::new().unwrap();
+        let base = "https://example.org/v1";
+        let catalog = SuggestionCatalog {
+            profile_id: Some("groq".into()),
+            cache: Arc::default(),
+        };
+        let models = parse_openai_compatible_models_response(r#"[{"id":"new-chat"}]"#).unwrap();
+        save_disk_cache_with_source_for_namespace("other", &models, Some(base));
+        assert!(catalog.alternatives(base, "old").is_empty());
+        save_disk_cache_with_source_for_namespace("groq", &models, Some(base));
+        assert!(
+            catalog
+                .alternatives("https://elsewhere.example/v1", "old")
+                .is_empty()
+        );
+        assert_eq!(catalog.alternatives(base, "old"), "new-chat");
+    }
+
+    #[test]
+    fn model_not_found_with_no_eligible_siblings_points_to_refresh() {
+        use reqwest::StatusCode;
+        let catalog = SuggestionCatalog {
+            profile_id: Some("musecode".into()),
+            cache: Arc::new(RwLock::new(ModelsCache {
+                fetched: true,
+                models: parse_openai_compatible_models_response(
+                    r#"[{"id":"OLD"},{"id":"sam-3.1"},{"id":"whisper-large-v3"}]"#,
+                )
+                .unwrap(),
+                ..Default::default()
+            })),
+        };
+        let hint = |body, source| {
+            http_error_hint(
+                StatusCode::NOT_FOUND,
+                "https://example.org/v1",
+                "old",
+                10,
+                body,
+                source,
+            )
+        };
+        let body = r#"{"error":{"code":"model_not_found"}}"#;
+        let recovery = hint(body, Some(&catalog));
+        assert_eq!(
+            recovery,
+            "Hint: Run /refresh-model-list, then choose a model with /model."
+        );
+        assert_eq!(hint("Route not found", Some(&catalog)), hint(body, None));
     }
 
     #[test]
