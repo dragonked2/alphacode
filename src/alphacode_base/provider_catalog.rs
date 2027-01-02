@@ -992,9 +992,7 @@ pub fn openai_compatible_profile_context_limit(profile_id: &str, model: &str) ->
             if model.starts_with("moonshotai/kimi-k3") {
                 return Some(256_000);
             }
-            return crate::alphacode_provider_core::models::open_weight_family_context_limit(
-                &model,
-            );
+            crate::alphacode_provider_core::models::open_weight_family_context_limit(&model)
         }
         // Atria Dawn Preview advertises a 256K context window.
         "atria" => Some(256_000),

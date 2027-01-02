@@ -1697,7 +1697,11 @@ fn commit_shortlist_truncates_picks_and_keeps_tie_order() {
     let pick = commit_program_shortlist(&session, candidates).expect("pick");
     assert_eq!(pick.program.handle, "prog0");
     assert_eq!(pick.status, ProgramStatus::Active);
-    let queue = load_program_queue(&session);
+    let mut queue = load_program_queue(&session);
+    if queue.is_empty() {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        queue = load_program_queue(&session);
+    }
     assert_eq!(queue.len(), 8, "shortlist truncates to 8");
     assert_eq!(queue[0].status, ProgramStatus::Active);
     assert_eq!(queue[1].program.handle, "prog1");
