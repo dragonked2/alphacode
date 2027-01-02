@@ -657,7 +657,7 @@ pub fn openai_compatible_profile_static_models(profile: OpenAiCompatibleProfile)
         }
         // Scrokroad's and AI API's `/models` need the key, so keep the default
         // selectable before the first refresh.
-        "musecode" | "scrokroad" | "aiapi-network" => {
+        "musecode" | "scrokroad" | "aiapi-network" | "anubisrouter" => {
             if let Some(model) = profile.default_model {
                 push(model);
             }
@@ -928,6 +928,11 @@ pub fn openai_compatible_profile_model_supports_chat(profile_id: &str, model: &s
     if profile_id.eq_ignore_ascii_case(crate::alphacode_provider_metadata::ORCAROUTER_PROFILE.id) {
         return orcarouter_model_supports_chat(model);
     }
+    if profile_id.eq_ignore_ascii_case(GROQ_PROFILE.id) {
+        // Groq mixes chat, audio, and safety models in /models. Apply the
+        // picker filter to the switching list and explicit selections too.
+        return crate::provider::is_listable_model_name(model);
+    }
     if profile_id.eq_ignore_ascii_case(AIAPI_NETWORK_PROFILE.id) {
         // The catalog also lists image, video, audio and embedding models and
         // says so in `type`. A model without a cached row stays selectable.
@@ -974,6 +979,23 @@ pub fn openai_compatible_profile_context_limit(profile_id: &str, model: &str) ->
         // direct profile runs through the OpenRouter/OpenAI-compatible provider
         // implementation, whose live catalog can be unavailable during startup.
         "deepseek" if model.starts_with("deepseek-v4-") => Some(1_000_000),
+        // Anubis Router publishes DeepSeek V4.x and Kimi models behind one key.
+        // The abliterated V4.1-flash variant keeps the family's 1M window;
+        // other listed V4.x models use 512k; Kimi K3 uses 256k.
+        "anubisrouter" => {
+            if model.contains("deepseek-v4.1-flash") && model.contains("abliterated") {
+                return Some(1_000_000);
+            }
+            if model.starts_with("deepseek/deepseek-v4") {
+                return Some(512_000);
+            }
+            if model.starts_with("moonshotai/kimi-k3") {
+                return Some(256_000);
+            }
+            return crate::alphacode_provider_core::models::open_weight_family_context_limit(
+                &model,
+            );
+        }
         // Atria Dawn Preview advertises a 256K context window.
         "atria" => Some(256_000),
         "musecode"

@@ -18,6 +18,7 @@ adheres to [Semantic Versioning](https://semver.org/).
 - Preserved tool-call thought signatures in interactive conversation history so providers can reuse them on follow-up requests.
 - Kept Gemini API thought signatures with their original tool calls when streaming and sending follow-up requests through Google's OpenAI-compatible endpoint.
 - Fixed Groq login validation returning HTTP 404 by replacing the retired `llama-3.1-8b-instant` default with `openai/gpt-oss-20b`.
+- Filtered Groq speech, transcription, and safety models from `/model` and blocked selecting them for chat.
 
 ### Added
 

@@ -1217,7 +1217,7 @@ fn hunt_brief(
     if !auto_references.is_empty() {
         let remaining = budget.saturating_sub(brief.len());
         let per_reference = remaining / auto_references.len();
-        if per_reference >= 600 {
+        if per_reference >= 200 {
             let mut excerpts = String::from("\n## Auto-loaded class references\n");
             for reference in &auto_references {
                 if let Some(body) = skill.get_reference(reference) {
