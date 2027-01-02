@@ -472,6 +472,13 @@ async fn complete_openrouter(
     let model_for_stream = model.clone();
     let provider_pin = Arc::clone(&provider.provider_pin);
     let key_source = provider.stream_key_source();
+    let catalog =
+        provider
+            .supports_model_catalog
+            .then(|| super::openrouter_sse_stream::SuggestionCatalog {
+                profile_id: provider.profile_id.clone(),
+                cache: Arc::clone(&provider.models_cache),
+            });
 
     let cancelled = tx.clone();
     crate::alphacode_provider_core::request_audit::spawn_stream(cancelled, async move {
@@ -501,6 +508,7 @@ async fn complete_openrouter(
                 provider_pin,
                 model_for_stream,
                 key_source,
+                catalog,
             ) => {},
         }
     });

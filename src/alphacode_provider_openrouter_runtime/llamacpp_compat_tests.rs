@@ -42,7 +42,11 @@ async fn counting_catalog_server(
                     serde_json::json!({"data":{"endpoints":[]}})
                 }.to_string();
             let body = if path.ends_with("/chat/completions") {
-                if reject_stream_usage
+                if serde_json::from_slice::<Value>(&payload).unwrap()["model"] == "retired" {
+                    status = "404 Not Found";
+                    r#"{"error":{"code":"model_not_found","message":"No access to retired"}}"#
+                        .to_string()
+                } else if reject_stream_usage
                     && serde_json::from_slice::<Value>(&payload)
                         .unwrap()
                         .get("stream_options")
@@ -304,6 +308,47 @@ async fn concurrent_cold_prefetch_and_picker_send_one_catalog_request() {
     .unwrap();
     done_tx.send(()).unwrap();
     assert_eq!(server.await.unwrap(), vec!["/v1/models"]);
+}
+
+#[tokio::test]
+async fn model_not_found_suggests_cached_chat_models_without_switching_or_retrying() {
+    let (base, done_tx, server) = counting_catalog_server(false).await;
+    let mut provider = local_no_auth_provider("retired");
+    provider.api_base = base;
+    provider.client = Client::builder().no_proxy().build().unwrap();
+    {
+        let mut cache = provider.models_cache.write().await;
+        cache.models = parse_openai_compatible_models_response(
+            r#"{"data":[
+                {"id":"retired"},{"id":"whisper-large-v3"},{"id":"vendor/chat"},
+                {"id":"vendor/chat"},{"id":"unsafe\nhint"},{"id":"rank","endpoint_capabilities":["rerank"]},
+                {"id":"chat-b"},{"id":"chat-c"},{"id":"chat-d"}
+            ]}"#,
+        )
+        .unwrap();
+        cache.fetched = true;
+    }
+    let mut stream = provider.complete(&[], &[], "fixture", None).await.unwrap();
+    let error = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while let Some(event) = stream.next().await {
+            if let Err(error) = event {
+                return error.to_string();
+            }
+        }
+        panic!("missing HTTP error");
+    })
+    .await
+    .unwrap();
+    done_tx.send(()).unwrap();
+    assert_eq!(server.await.unwrap(), ["/v1/chat/completions"]);
+    assert_eq!(provider.model(), "retired");
+    assert!(error.contains("404 Not Found") && error.contains("No access to retired"));
+    assert!(
+        error.ends_with(
+            "Hint: Choose another model with /model. The cached catalog lists vendor/chat, chat-b, chat-c."
+        ),
+        "{error}"
+    );
 }
 
 #[tokio::test]
